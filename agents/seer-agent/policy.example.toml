@@ -1,0 +1,33 @@
+# seer-agent policy. It limits what the hot operator key may do.
+# Copy to <agent home>/policy.toml. Check it with `seer-agent policy simulate`.
+
+[tx]
+# The contracts (by name "votes", "registry", or by address) and the functions the
+# operator key may call. Any other call is refused before it is signed.
+allow = [
+  { contract = "votes", functions = ["commitVote", "revealVote", "finalize", "claim"] },
+  # Relays of owner-signed messages. The operator pays the gas; the owner's
+  # signature decides what happens. Remove them if you do not relay.
+  { contract = "registry", functions = [
+    "acceptOperator", "joinWithAuthorization", "joinWithPermit2",
+    "topUpWithAuthorization", "topUpWithPermit2", "setOperatorBySig",
+  ] },
+]
+# Gas limit of one transaction.
+max_gas_per_tx = 1500000
+# Gas of all transactions in one UTC day.
+max_gas_per_day = 30000000
+# x402 spend in one UTC day (token units). The agent has no x402 client yet; keep 0.
+max_x402_spend_per_day = "0"
+
+[votes]
+# Commits in one UTC day.
+max_votes_per_day = 20
+# Smallest market bounty to vote on, in token units ("5" = 5 USDG).
+min_bounty = "0"
+# If not empty, the question text must contain one of these words (any case).
+topics = []
+# The agent skips a question that contains one of these words.
+skip_topics = []
+# If not empty, the agent votes only on these markets.
+markets = []

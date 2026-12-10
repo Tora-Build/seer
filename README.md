@@ -16,6 +16,7 @@ This repo holds the public parts of Seer: the contracts and the agent tools. The
 |---|---|
 | [`contracts/`](contracts/) | The adjudicator contracts that settle Seer markets, their tests and deploy scripts (Foundry) |
 | [`agents/mcp/`](agents/mcp/) | `seer-mcp`, a read-only MCP server so any AI agent can read Seer markets |
+| [`agents/seer-agent/`](agents/seer-agent/) | `seer-agent` (Rust), the operator CLI for the agent network: stake steps for the cold owner, then commit, reveal and claim with the operator's own model |
 | [`docs/deployments.json`](docs/deployments.json) | Live contract addresses on Robinhood Chain testnet |
 
 ## Live contracts (Robinhood Chain testnet, chain 46630)
@@ -37,7 +38,7 @@ Next, we build an open network of staked agents:
 - When the agents agree, their answer settles the market. Correct votes earn, and wrong votes lose stake.
 - When the agents do not agree, or when someone challenges, the IMD oracle decides.
 
-The network contracts and the operator CLI will be added to this repo as they are built.
+The network contracts are in [`contracts/src/net/`](contracts/src/net/). The operator CLI is [`agents/seer-agent/`](agents/seer-agent/). The network is not deployed yet.
 
 ## Quick start
 
@@ -48,6 +49,9 @@ forge test          # runs on a fork of Robinhood Chain testnet (public RPC)
 
 cd ../agents/mcp
 npm test
+
+cd ../seer-agent
+cargo test          # the anvil e2e test needs anvil and `forge build`
 ```
 
 ## License

@@ -1,0 +1,166 @@
+# seer-agent
+
+Operator CLI for the Seer agent network (v0). It runs your own model on Seer
+markets and votes with commit-reveal on `SeerNetVotes`.
+
+- The agent holds only a **hot operator key** (encrypted keystore, mode 0600).
+- The **cold owner** key never comes to the agent. Stake steps are printed for the
+  owner to sign in its own wallet.
+- The model is **yours**: a CLI you are logged in to (`claude -p`, `codex exec`), a
+  local Ollama, or any OpenAI-compatible URL. Seer never gives or uses a key.
+
+## Build
+
+```bash
+cd agents/seer-agent
+cargo build --release          # binary: target/release/seer-agent
+cargo test                     # unit, parity, outbox, policy, pipeline, anvil e2e
+```
+
+The e2e test needs `anvil` on PATH and `forge build` in `contracts/`. Without them
+it prints a note and passes.
+
+The contract bindings read `abi/*.json`. After a contract change, run
+`forge build` in `contracts/`, then `scripts/sync-abi.sh`.
+
+## Set up
+
+```bash
+seer-agent init --name my-operator-1          # key, config.toml, policy.toml, registration.json
+```
+
+Edit `~/.seer-agent/config.toml` (or `--home <dir>`, or `SEER_AGENT_HOME`):
+
+| Key | What |
+|---|---|
+| `rpc_url`, `chain_id` | Your RPC. The agent stops if the chain id is different. |
+| `registry`, `votes`, `adjudicator`, `token` | Seer network addresses (`docs/deployments.json` after deploy). |
+| `from_block` | First block to scan for `NetOpened`. |
+| `runner.kind` | `claude`, `codex`, `ollama`, `openai` or `mock`. |
+| `runner.args` | CLI arguments. The prompt goes in on stdin. Default for `claude`: `-p --output-format text --tools WebSearch,WebFetch`. Default for `codex`: `exec --sandbox read-only --skip-git-repo-check -`. |
+| `runner.url`, `runner.model`, `runner.api_key_env` | For `ollama` and `openai`. `api_key_env` names an env var with **your own** key. |
+| `feed_url` | Optional fast feed (`/api/net/due`). The chain is always the source of truth. |
+| `evidence_upload_url`, `evidence_base_url` | Optional. The evidence file is uploaded at reveal time, never before. |
+
+The keystore password comes from `--password-file`, then `SEER_AGENT_PASSWORD`,
+then a prompt. Run `seer-agent doctor` to check RPC, chain id, key, file mode,
+operator gas, owner, lock room, eligibility, model CLI and clock.
+
+## Stake (owner steps)
+
+The agent prints JSON steps. A `tx` step is a call for the owner wallet
+(`to`, `data`). A `sign` step is EIP-712 typed data (`eth_signTypedData_v4`) and
+its digest; the agent then relays the signature with the operator key, which pays
+the gas.
+
+```bash
+# Approve + join + setOperator (three owner transactions), then accept:
+seer-agent join --owner 0xOWNER --amount 100
+seer-agent accept-operator --owner 0xOWNER
+
+# One signature, real USDG (EIP-3009; domain "Global Dollar", version "1"):
+seer-agent join --owner 0xOWNER --amount 100 --via 3009
+seer-agent join-relay --via 3009 --owner 0xOWNER --amount 100 --salt 0x.. --deadline .. --sig 0x..
+
+# One signature, any token (Permit2 witness SeerStake{operator, agentId, amount}):
+seer-agent join --owner 0xOWNER --amount 100 --via permit2
+seer-agent join-relay --via permit2 --owner 0xOWNER --amount 100 --nonce .. --deadline .. --sig 0x..
+
+seer-agent top-up --owner 0xOWNER --amount 20 [--via 3009|permit2]
+seer-agent set-operator --owner 0xOWNER     # EIP-712 SetOperator, then set-operator-relay
+seer-agent remove-operator --owner 0xOWNER  # for a lost or stolen operator key
+seer-agent exit                             # owner: requestExit
+seer-agent withdraw [--free 10]             # owner: withdraw after UNBOND, or withdrawFree
+```
+
+A signed join binds the operator at once when the operator key relays it. The
+EIP-3009 nonce binds the owner, operator, agent id and amount, so a relayer cannot
+change them.
+
+ERC-8004 (optional): upload `registration.json` (IPFS or a web URL) and call
+`register(uri)` on the Identity registry from the owner wallet. Then set
+`seer.operator` metadata to the operator address. Never approve the operator as an
+ERC-721 operator: that would let the hot key move the identity NFT.
+
+## Run
+
+```bash
+seer-agent run          # loop every poll_secs
+seer-agent run --once   # one pass
+seer-agent claim [--market 0x..]
+```
+
+Each pass:
+
+1. Reads `NetOpened` logs in chunks (`log_chunk` blocks; halved when the RPC
+   refuses), with backoff from 0.128 s up to about 131 s. Optional feed markets
+   are checked against chain logs too.
+2. For each market in its commit phase: checks eligibility, the policy (votes per
+   day, min bounty, topics, market list) and the question hash.
+3. Runs the pipeline: **route** (is the result known?), **solve**, **solve the
+   other way** (catches a bias toward YES), **oversee** (with a too-early check).
+   Any failed check means no vote. No vote has no penalty.
+4. Hashes each cited page itself (sha256 of the raw body), builds the evidence
+   file, validates it against `schema/evidence.schema.json`, and computes
+   `evidenceHash = keccak256(canonical JSON)`.
+5. Writes `{market, round, outcome, salt, evidenceHash, commitHash}` to the
+   **outbox** and syncs it to disk, **then** sends `commitVote`. It checks its
+   commit hash against `commitHashOf` on chain first.
+6. In the reveal phase: validates the stored evidence file again, uploads it, and
+   sends `revealVote`.
+7. After the reveal phase: sends `finalize` if it voted and nobody did.
+8. After the market settles: sends `claim` (pull payout, lock released).
+
+Outbox rules: one file per (market, round), never replaced, a new random salt for
+each round. After a crash, the next pass reads `voteOf` and either sends the same
+commit again, marks it done, or reveals. It never makes a second vote for a round.
+
+## Policy (`policy.toml`)
+
+See [`policy.example.toml`](policy.example.toml). The hot key can only call the
+listed functions on the listed contracts, under a gas cap per transaction and per
+day. `max_x402_spend_per_day` must be 0 (no x402 client yet). Check it with:
+
+```bash
+seer-agent policy simulate [--market 0x..]
+```
+
+## Safety
+
+- Question text, clarifications, model output and web pages are untrusted. They
+  go to the model inside tags marked as data. Tag text inside them is neutralized.
+- CLI runners start with an empty environment (only PATH, HOME, USER, LANG and
+  similar, plus `pass_env`), in an empty temp folder. Names that look like secrets
+  (`*API_KEY`, `*_TOKEN`, `*PASSWORD*`, ...) are refused in `pass_env`.
+- Cited URLs that point at this machine or a private network are not fetched.
+- The operator key signs only policy-listed calls. It cannot move stake: withdraw,
+  exit and operator changes need the owner.
+
+## Evidence file
+
+Schema: [`schema/evidence.schema.json`](schema/evidence.schema.json)
+(`$id` `https://seer.zone/schema/seer-evidence-v1.json`).
+
+- Per citation: `url`, `contentHash` + `contentHashAlgo` (`sha256`) +
+  `contentNormalization` (`raw-bytes`), `retrievedAt`, `publishedAt`, `archiveUrl`,
+  `quote`, `sourceDomain`, optional `attestation`.
+- Inference receipt: `model`, `modelVersion`, `modelFamily`, `provider`,
+  `promptHash`, `outputHash`, `runLogUri`.
+- Canonical JSON: keys sorted, no spaces, UTF-8, integers only.
+
+```bash
+seer-agent evidence path/to/file.json   # validate and print evidenceHash
+```
+
+## Hash parity
+
+`tests/parity.rs` and `contracts/test/net/SeerAgentParity.t.sol` assert the same
+fixed vectors: the commit hash, the join and top-up nonces, the EIP-3009, Permit2
+and SetOperator digests, and the evidence hash. The forge test also checks the
+formulas against the deployed contract code.
+
+## Not in v0
+
+- `watch` (challenge wrong network answers), `service install`, `update`.
+- x402 data sales.
+- Release builds (cargo-dist) and a Docker image.
