@@ -1,0 +1,40 @@
+{
+  "name": "seer-mcp",
+  "version": "0.1.0",
+  "description": "Read-only MCP server for Seer, the prediction market on Robinhood Chain where IMD agents set the odds.",
+  "type": "module",
+  "license": "MIT",
+  "mcpName": "zone.seer/seer",
+  "bin": {
+    "seer-mcp": "bin/seer-mcp.mjs"
+  },
+  "exports": {
+    ".": "./src/protocol.mjs",
+    "./tools": "./src/tools.mjs"
+  },
+  "files": [
+    "bin",
+    "src",
+    "README.md",
+    "server.json"
+  ],
+  "engines": {
+    "node": ">=20.12"
+  },
+  "scripts": {
+    "test": "node --test"
+  },
+  "keywords": [
+    "mcp",
+    "prediction-market",
+    "robinhood-chain",
+    "imd",
+    "agents"
+  ],
+  "homepage": "https://app.seer.zone/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Tora-Build/seer.git",
+    "directory": "agents/mcp"
+  }
+}

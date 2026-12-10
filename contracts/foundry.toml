@@ -1,0 +1,32 @@
+# Seer contracts for a sooth-factory node. SeerIMDAdjudicator is Seer's code; the
+# other files in src/ are an unmodified MIT copy from sooth-factory (VENDORED.md).
+# The tests run on a fork of Robinhood testnet against node A (test/seer/NodeAFork.sol).
+[profile.default]
+src = "src"
+out = "out"
+libs = ["lib"]
+test = "test"
+script = "script"
+solc_version = "0.8.33"
+optimizer = true
+optimizer_runs = 200
+via_ir = false
+auto_detect_remappings = false
+remappings = [
+  "forge-std/=lib/forge-std/src/",
+  "@openzeppelin/contracts/=lib/openzeppelin-contracts/contracts/",
+]
+fs_permissions = [{ access = "read", path = "./deployments" }]
+# forge test forks node A's chain at the latest block (the public RPC keeps no old
+# state). Another RPC: forge test --fork-url <url>.
+eth_rpc_url = "https://rpc.testnet.chain.robinhood.com"
+
+[fuzz]
+runs = 512
+
+[fmt]
+line_length = 90
+tab_width = 4
+
+[lint]
+lint_on_build = false

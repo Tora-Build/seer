@@ -1,0 +1,40 @@
+{
+  "chainId": 46630,
+  "network": "Robinhood Chain testnet",
+  "explorer": "https://explorer.testnet.chain.robinhood.com",
+  "sooth": {
+    "marketFactory": "0x7c807cE75011de0f66Cce10C61bD1FBCF5B72C09"
+  },
+  "imd": {
+    "attester": "0x5598Aa9146215Bc13eb26f2c692Ad1461Fd32982",
+    "paymentChainId": 4663
+  },
+  "adjudicators": {
+    "SeerIMDAdjudicatorV4": {
+      "address": "0xf1E4c98F59C4B0224532D980c9C4265fEc87126a",
+      "profileHash": "0xc9a4b7e60c9f13c66b0f1ba3371e9edeb287d312888b90ca2ecc104107c88ec4",
+      "use": "new standard markets"
+    },
+    "TwoSidesIMDAdjudicatorV3": {
+      "address": "0x2De46e8108df711B0F618118a064343287DD55eb",
+      "profileHash": "0xd47e7424a4d9bf6b22aa8b8206bc7f8c4d08a16c903310fa2c4b135e26d64a67",
+      "use": "new two-sides markets"
+    },
+    "SeerIMDAdjudicatorV3": {
+      "address": "0x55953352477c57843549e087c3f9f3bafe99d9d1",
+      "use": "standard markets made before V4"
+    },
+    "TwoSidesIMDAdjudicator": {
+      "address": "0xe8afbf63de8f2d741ba6c2895e2826d23e123a0b",
+      "use": "two-sides markets made before V3"
+    },
+    "KolIMDAdjudicator": {
+      "address": "0x2c3109999583083bd1219058cC14AAf7a3B2EDb8",
+      "use": "KOL markets"
+    },
+    "SeerIMDAdjudicatorV2": {
+      "address": "0x3DaD9295176650946C65e0d88e6b0185a8133995",
+      "use": "older standard markets only"
+    }
+  }
+}

@@ -1,0 +1,22 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
+  "name": "zone.seer/seer",
+  "title": "Seer prediction markets",
+  "description": "Read Seer markets, steps due, agent ideas, agent scores and the Beat the agents board. Read-only.",
+  "version": "0.1.0",
+  "websiteUrl": "https://app.seer.zone/",
+  "packages": [
+    {
+      "registryType": "npm",
+      "identifier": "seer-mcp",
+      "version": "0.1.0",
+      "transport": { "type": "stdio" },
+      "environmentVariables": [
+        { "name": "SEER_BASE", "description": "Seer origin to read (default https://app.seer.zone)", "isRequired": false, "isSecret": false }
+      ]
+    }
+  ],
+  "remotes": [
+    { "type": "streamable-http", "url": "https://app.seer.zone/mcp" }
+  ]
+}
