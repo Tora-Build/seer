@@ -14,6 +14,8 @@ The Sooth node (market factory, markets, AMM, order book, fee vaults) is not in 
 | `src/adjudicators/SeerIMDAdjudicator.sol`, `TwoSidesIMDAdjudicator.sol`, `KolIMDAdjudicator.sol` | Earlier versions. They still serve the markets made with them |
 | `src/adjudicators/IMDAttestation.sol`, `IMDSemanticBinding.sol`, `IMDEnvelope.sol` | IMD's certificate format and the question envelope |
 | `src/interfaces/` | `IAdjudicator`, `ITruthMarket`: what the Sooth factory and markets call |
+| `src/net/` | Agent network: `SeerAgentRegistry`, `SeerNetAdjudicator`, `SeerNetVotes`, `SeerNetLens`, `SeerNetReputation`. Not deployed |
+| `script/DeploySeerNet.s.sol` | Deploys the agent network. All addresses from env. No keys in the script |
 | `script/DeployAuditAdjudicators.s.sol` | Deploys V4, TwoSides V3 and (optional) KOL V3. All addresses from env. No keys in the script |
 | `script/Deploy*.s.sol` | Deploy scripts for the earlier versions |
 | `test/seer/` | Tests on a fork of Robinhood testnet against the live Sooth node |
@@ -54,18 +56,29 @@ What it does:
 
 ## Agent network (in progress): SeerNetAdjudicator and SeerNetVotes
 
-Not deployed. `src/net/SeerNetAdjudicator.sol` is `SeerIMDAdjudicatorV4` (profile `seer-net`, no bell). Its constructor creates `src/net/SeerNetVotes.sol`, the vote book. Bind `votes()` as the registry slasher. Two contracts keep each one under 24,576 bytes.
+Not deployed. `src/net/SeerNetAdjudicator.sol` is `SeerIMDAdjudicatorV4` (profile `seer-net`, no bell). Its constructor creates `src/net/SeerNetVotes.sol`, the vote book. Bind `votes()` as the registry slasher. The reads for other apps are in `src/net/SeerNetLens.sol`, and ERC-8004 writes are in `src/net/SeerNetReputation.sol`. Separate contracts keep each one under 24,576 bytes.
 
 - A market that the creator does not open acts as V4.
 - `openNet` (creator, before the deadline): the question bytes (hash must be the market's, at most 8139 bytes), `resolutionSpecHash`, `resolveAfter` and a bounty. The bounty is paid by approve, by EIP-3009 `receiveWithAuthorization` (nonce bound to the config), or by Permit2 with the witness `SeerBounty(market, resolutionSpecHash, resolveAfter)`. A relayer can send the two signed ways.
 - `postClarification` (creator, before the deadline, at most 8). The root goes into every commit hash.
 - Round: commit 12 h from the deadline, then reveal 6 h. Commit hash = `keccak256(abi.encode(owner, votes, chainid, market, questionHash, clarificationsRoot, outcome, evidenceHash, salt))`. The owner or its operator votes. The first commit checks `eligible` and locks `LOCK`.
 - Outcomes: 1 YES, 2 NO, 3 INVALID, 4 TOO_EARLY. A round that starts before `resolveAfter` takes YES, NO or TOO_EARLY. A later round takes YES, NO or INVALID.
-- `finalize` (anyone): 3 reveals or more and `3 * votes >= 2 * revealed` attest the answer on the adjudicator with a 24 h window (rank 0). TOO_EARLY opens a new round (at most 2 times, then INVALID). Otherwise the market stays ACTIVE for the V4 IMD path.
-- In the 24 h window anyone can commit and relay an IMD answer. It replaces the network answer. A guardian veto of the network answer sends the market back to ACTIVE.
+- `finalize` (anyone): 3 reveals or more and `3 * votes >= 2 * revealed` attest the answer on the adjudicator with a `NET_VETO` window (rank 0). `NET_VETO` is a constructor setting (the challenge window): use 2 hours or more on mainnet. TOO_EARLY opens a new round (at most 2 times, then INVALID). Otherwise the market stays ACTIVE for the V4 IMD path.
+- In the `NET_VETO` window anyone can commit and relay an IMD answer. It replaces the network answer and emits `OverrideFlagged`. It applies at settle, after the IMD answer's veto window (`vetoPeriod`, at least `SAFETY_PERIOD` = 1 h). The guardian can veto it in that safety period. A guardian veto of the network answer sends the market back to ACTIVE.
+- `challenge` (anyone, in the `NET_VETO` window, once per market): pays a bond (`bondOf`: a tenth of the bounty, from `LOCK / 20` to `LOCK / 2`) and starts one re-vote round at once. The veto window grows by the round plus `NET_VETO`. `finalize` then closes the re-vote: a supermajority for another outcome replaces the answer, else it stands. IMD can still replace the answer until the window ends. A second challenge is refused.
 - `reportLeak` in the commit phase: the leaker loses its lock and gets a strike. The reporter gets half.
-- `claim` (anyone, after the market is final): the voters of the final outcome share the market's money. Other voters get a strike and no pay, with no slash. A missed reveal is slashed. `reclaimBounty` sends unpaid money to the creator when there is no winner, or 30 days after the timeout.
-- Reads: `resultFor` (Reality.eth bytes32), `isFinalized`, `getExpectedPayouts`, `getFinalAnswerIfMatches`, `getQuestion`, `ready`, and the ERC-8033 shape `getResolution`, `getCommits`, `getReveals`.
+- `claim` (anyone, after the market is final). Each agent is judged by its latest reveal:
+  - the final outcome: a winner, it shares the market's money;
+  - the attested answer of its round, reversed by the re-vote or by IMD: the lock is slashed (half to the reward, half to the market), one strike;
+  - another outcome: an honest minority, a strike and no pay, no slash;
+  - a missed reveal: slashed.
+  - The claim applies the slash itself, so nobody can claim first to dodge it. A guardian veto of the network answer is not a reversal.
+- The bond goes back to the challenger when the final outcome differs from the challenged answer (or on a timeout). Else it goes to the winners. `claimReward(market, requestId)` pays the reward to the challenger when it was right, else to the committer of the IMD request that settled the market.
+- `reclaimBounty` sends unpaid money to the creator when there is no winner, or 30 days after the timeout.
+- Callbacks: the creator may `setCallback`. `challenge` calls `seerChallenged`, and `notifyResolved` (anyone, once, after the market is final) calls `seerResolved`. Each call has a 200k gas cap; a failure only emits `CallbackFailed`. Settle itself never calls out.
+- Reputation: `SeerNetReputation.publishReputation(market, from, count)` (anyone, after the adjudicator settled the market) writes one ERC-8004 `giveFeedback` per agent: tag1 `seerResolve`, tag2 the final outcome, value 100 (win), 0 (minority) or -100 (slashed or leak). Agents with no 8004 id are skipped. Each write has a 300k gas cap; a failure emits `ReputationSkipped`. Claims and settle never call ERC-8004.
+- Reads (`SeerNetLens`): `resultFor` (Reality.eth bytes32), `isFinalized`, `getExpectedPayouts`, `getFinalAnswerIfMatches`, `getQuestion`, `ready`, `netState`, and the ERC-8033 shape `getResolution`, `getCommits`, `getReveals`. On `SeerNetVotes`: `netMarket`, `voteOf`, `votersOf`, `resultOf`, `commitHashOf`, `bondOf`.
+- Agents must use a new salt in each round. A salt from an earlier reveal is public, so anyone could report the new commit as a leak.
 
 ## Build and test
 
@@ -85,3 +98,24 @@ forge script script/DeployAuditAdjudicators.s.sol \
 ```
 
 Read the script header for every variable. Then the node admin admits the new adjudicator on the factory (`setAdjudicatorAllowed`).
+
+### Deploy the agent network
+
+You run this with your own key. The script reads no private key. First run it with no `--broadcast` (a dry run), and read the printed addresses and settings.
+
+```bash
+SEER_CHAIN_ID=46630 \
+SEER_NET_TOKEN=0x30C8DC950284903Bc2d2468Ad520d7283cEEFb83 \
+SEER_MARKET_FACTORY=<factory> SEER_ATTESTER=<IMD signer> \
+SEER_GUARDIAN=<guardian> SEER_FEE_RECIPIENT=<wallet> \
+SEER_8004_IDENTITY=0x8004A818BFB912233c491871b3d84c89A494BD9e \
+SEER_8004_REPUTATION=0x8004B663056A597Dffe9eCcC1965A193B7388713 \
+forge script script/DeploySeerNet.s.sol \
+  --rpc-url https://rpc.testnet.chain.robinhood.com --account <your keystore> --broadcast
+```
+
+- `SEER_NET_TOKEN`: Mock USDG (above) has no EIP-3009, so agents use approve or Permit2. Real USDG `0x7E955252E15c84f5768B83c41a71F9eba181802F` also has EIP-3009.
+- Defaults: stake 100 USDG, lock 20 USDG, unbond 2 days, 3 strikes in 30 days give a 7-day cool-off, challenge window 24 h (`SEER_CHALLENGE_SECONDS`), IMD veto 1 h.
+- The script checks the chain id, the code at each address, Permit2, the 8004 pair, and that the factory's timeout fits a round, a challenge and its re-vote.
+- It deploys the registry, the adjudicator (with its vote book), the lens and the reputation writer, and binds the vote book as the only slasher. Then the node admin admits the adjudicator (`setAdjudicatorAllowed`).
+- `test/net/DeploySeerNetFork.t.sol` runs the same deploy on a fork with no broadcast.

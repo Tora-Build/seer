@@ -10,6 +10,7 @@ import {ISeerAgentRegistry} from "src/net/ISeerAgentRegistry.sol";
 import {ISeerNet} from "src/net/ISeerNet.sol";
 import {IERC3009} from "src/net/IERC3009.sol";
 import {IPermit2} from "src/net/IPermit2.sol";
+import {ISeerNetCallback} from "src/net/ISeerNetCallback.sol";
 
 /// @notice The parts of SeerNetAdjudicator that SeerNetVotes uses.
 interface INetAdjudicator {
@@ -19,6 +20,12 @@ interface INetAdjudicator {
         returns (IAdjudicator.MarketState memory);
     function netLimit(address market) external view returns (uint256);
     function attestNet(address market, uint8 outcome, bytes32 digest) external;
+    function challengeNet(address market, uint64 extra) external;
+    function reviseNet(address market, uint8 outcome, bytes32 digest) external;
+    function answerRankOf(address market) external view returns (uint32);
+    function commitRank(address market, bytes32 id) external view returns (uint32);
+    function spent(address market, bytes32 id) external view returns (bool);
+    function committerOf(address market, bytes32 id) external view returns (address);
     function netAnswerOf(address market)
         external
         view
@@ -47,9 +54,26 @@ interface INetAdjudicator {
  *  or TOO_EARLY. In a round that starts at or after resolveAfter, YES, NO or
  *  INVALID.
  *
- *  Money of one market: `collected` (the bounty plus the slashed locks of this
- *  market) and `paid`. Every payout keeps paid <= collected, so each market is
- *  solvent alone. Payouts are pull claims.
+ *  Challenge (net-4): in the network answer's veto window anyone may post a bond
+ *  (challenge). One re-vote round runs at once. A re-vote supermajority for
+ *  another outcome replaces the answer; else the answer stands. IMD may replace
+ *  the answer until the extended window ends. One challenge per market.
+ *
+ *  Final outcome F: the market's settled outcome. Each agent is judged by its
+ *  latest reveal (in a round that counts):
+ *   - F: a winner, shares the market's money;
+ *   - the attested answer of its round, and F differs: the lock is slashed (half
+ *     to the challenger if right, else to the IMD committer of the final answer;
+ *     half to the market's money);
+ *   - another outcome: an honest minority, no pay, one strike;
+ *   - no reveal, or a proven leak: the lock is slashed.
+ *  The challenger gets the bond back when F differs from the challenged answer
+ *  (or on a timeout), else the bond goes to the market's money.
+ *
+ *  Money of one market: `collected` (the bounty, slashed locks, lost bond) and
+ *  `paid`; `reward` and `rewardPaid` for the challenger or IMD committer. Every
+ *  payout keeps paid <= collected, so each market is solvent alone. Payouts are
+ *  pull claims; a failed transfer in one claim never blocks another.
  *
  *  No ERC-8004 call is on any path here.
  */
@@ -72,6 +96,11 @@ contract SeerNetVotes is ReentrancyGuard {
     /// @notice After the market timeout, winners have this long before a reclaim
     ///         can take money they did not claim.
     uint64 public constant CLAIM_WINDOW = 30 days;
+    /// @notice Gas for one creator callback (try/catch style; a failure only emits).
+    uint256 public constant CALLBACK_GAS = 200_000;
+
+    uint8 internal constant REVOTE_RUNNING = 1;
+    uint8 internal constant REVOTE_DONE = 2;
 
     uint8 internal constant V4_ACTIVE = 1;
     uint8 internal constant V4_SETTLED = 4;
@@ -92,8 +121,11 @@ contract SeerNetVotes is ReentrancyGuard {
     uint8 internal constant C_WRONG = 2;
     uint8 internal constant C_MISSED = 3;
     uint8 internal constant C_NEUTRAL = 4;
+    uint8 public constant C_REVERSED = 5; // in an attested majority that F reversed
+    uint8 public constant C_LEAKED = 6;
 
-    IPermit2 public constant PERMIT2 = IPermit2(0x000000000022D473030F116dDEE9F6B43aC78BA3);
+    IPermit2 public constant PERMIT2 =
+        IPermit2(0x000000000022D473030F116dDEE9F6B43aC78BA3);
     bytes32 public constant BOUNTY_AUTH_TAG = keccak256("SeerBounty");
     bytes32 public constant BOUNTY_WITNESS_TYPEHASH = keccak256(
         "SeerBounty(address market,bytes32 resolutionSpecHash,uint64 resolveAfter)"
@@ -130,6 +162,10 @@ contract SeerNetVotes is ReentrancyGuard {
     mapping(address market => mapping(address owner => ISeerNet.Vote)) internal _votes;
     /// @dev Owners that took a lock on a market, in order.
     mapping(address market => address[]) internal _voters;
+    /// @notice Creator's callback recipient (0 = none).
+    mapping(address market => address) public callbackOf;
+    /// @notice seerResolved was sent (once per market).
+    mapping(address market => bool) public notified;
 
     constructor(ISeerAgentRegistry registry_) {
         adjudicator = INetAdjudicator(msg.sender);
@@ -153,7 +189,7 @@ contract SeerNetVotes is ReentrancyGuard {
         uint8 how,
         bytes calldata pay
     ) external nonReentrant {
-        IAdjudicator.MarketState memory st = adjudicator.getMarketState(market);
+        IAdjudicator.MarketState memory st = _st(market);
         ISeerNet.NetMarket storage n = _markets[market];
         if (st.phase != V4_ACTIVE || n.state != 0) revert ISeerNet.NotOpenable();
         if (block.timestamp >= st.deadline) revert ISeerNet.WrongPhase();
@@ -184,7 +220,9 @@ contract SeerNetVotes is ReentrancyGuard {
         uint256 before = token.balanceOf(address(this));
         if (how == PAY_APPROVE) {
             if (msg.sender != creator) revert ISeerNet.NotCreator();
-            if (cfg.bounty != 0) token.safeTransferFrom(creator, address(this), cfg.bounty);
+            if (cfg.bounty != 0) {
+                token.safeTransferFrom(creator, address(this), cfg.bounty);
+            }
         } else if (how == PAY_3009) {
             _pull3009(market, creator, cfg, pay);
         } else if (how == PAY_PERMIT2) {
@@ -275,7 +313,9 @@ contract SeerNetVotes is ReentrancyGuard {
         pure
         returns (bytes32)
     {
-        return keccak256(abi.encode(BOUNTY_WITNESS_TYPEHASH, market, specHash, resolveAfter));
+        return keccak256(
+            abi.encode(BOUNTY_WITNESS_TYPEHASH, market, specHash, resolveAfter)
+        );
     }
 
     /// @notice The creator adds a clarification before the deadline (so before the
@@ -294,7 +334,9 @@ contract SeerNetVotes is ReentrancyGuard {
         ) revert ISeerNet.ClarificationsClosed();
         uint8 i = n.clarifications++;
         n.clarificationsRoot = keccak256(abi.encode(n.clarificationsRoot, i, textHash));
-        emit ISeerNet.ClarificationPosted(market, i, textHash, uri, uint64(block.timestamp));
+        emit ISeerNet.ClarificationPosted(
+            market, i, textHash, uri, uint64(block.timestamp)
+        );
     }
 
     // ---------------------------------------------------------------- votes
@@ -305,12 +347,14 @@ contract SeerNetVotes is ReentrancyGuard {
     ///         locks LOCK in the registry. A vote in a later round uses that lock.
     function commitVote(address market, bytes32 h) external {
         ISeerNet.NetMarket storage n = _markets[market];
-        IAdjudicator.MarketState memory st = adjudicator.getMarketState(market);
-        if (n.state != uint8(ISeerNet.NetState.VOTING) || st.phase != V4_ACTIVE) {
-            revert ISeerNet.WrongPhase();
-        }
-        if (block.timestamp < n.roundStart || block.timestamp >= n.roundStart + COMMIT_PHASE)
-        {
+        IAdjudicator.MarketState memory st = _st(market);
+        if (n.revote == REVOTE_RUNNING
+                ? ITruthMarket(market).isSettled()
+                : (n.state != uint8(ISeerNet.NetState.VOTING) || st.phase != V4_ACTIVE)) revert ISeerNet.WrongPhase();
+        if (
+            block.timestamp < n.roundStart
+                || block.timestamp >= n.roundStart + COMMIT_PHASE
+        ) {
             revert ISeerNet.WrongPhase();
         }
         if (h == bytes32(0)) revert ISeerNet.NoCommit();
@@ -321,6 +365,8 @@ contract SeerNetVotes is ReentrancyGuard {
         if (f & F_COMMITTED != 0) {
             if (v.round == n.round) revert ISeerNet.AlreadyCommitted();
             if (f & F_REVEALED == 0) revert ISeerNet.MissedReveal();
+            // A new vote replaces the agent's latest reveal in the payout count.
+            if (v.round >= n.base) --n.last[v.outcome];
         }
         if (f & F_LOCKED == 0) {
             if (!registry.eligible(owner, st.deadline)) revert ISeerNet.NotEligible();
@@ -365,6 +411,7 @@ contract SeerNetVotes is ReentrancyGuard {
         v.flags = f | F_REVEALED;
         v.outcome = outcome;
         ++n.tally[outcome];
+        ++n.last[outcome];
         ++n.revealed;
         emit ISeerNet.VoteRevealed(market, owner, n.round, outcome);
         emit ISeerNet.EvidenceSubmitted(market, owner, evidenceHash, evidenceURI);
@@ -407,32 +454,32 @@ contract SeerNetVotes is ReentrancyGuard {
     ///         which the adjudicator attests with its NET_VETO window. A TOO_EARLY
     ///         supermajority reopens a round (INVALID after the last round). Else
     ///         no agreement, and the V4 IMD path goes on.
+    ///         After a challenge, it closes the re-vote: a supermajority for another
+    ///         outcome replaces the answer (if it is still live); else it stands.
     function finalize(address market) external nonReentrant {
         ISeerNet.NetMarket storage n = _markets[market];
+        if (block.timestamp < uint256(n.roundStart) + ROUND) {
+            revert ISeerNet.WrongPhase();
+        }
+        if (n.revote == REVOTE_RUNNING) return _finalizeRevote(market, n);
         if (n.state != uint8(ISeerNet.NetState.VOTING)) revert ISeerNet.WrongPhase();
-        if (block.timestamp < uint256(n.roundStart) + ROUND) revert ISeerNet.WrongPhase();
         // An IMD answer came first: it stands, and no network answer is given.
-        if (adjudicator.getMarketState(market).phase != V4_ACTIVE) {
+        if (_st(market).phase != V4_ACTIVE) {
             revert ISeerNet.ImdFirst();
         }
         uint256 limit = adjudicator.netLimit(market);
 
         uint16 r = n.revealed;
-        uint8 top;
-        uint16 topVotes;
-        for (uint8 o = 1; o <= uint8(ISeerNet.Outcome.TOO_EARLY); ++o) {
-            if (n.tally[o] > topVotes) {
-                topVotes = n.tally[o];
-                top = o;
-            }
-        }
-        if (r >= QUORUM && uint256(topVotes) * 3 >= uint256(r) * 2) {
+        (uint8 top, uint16 topVotes, bool agree) = _top(n);
+        if (agree) {
             if (top == uint8(ISeerNet.Outcome.TOO_EARLY)) {
                 if (n.round < MAX_ROUND && block.timestamp + ROUND < limit) {
                     ++n.round;
+                    n.base = n.round;
                     n.roundStart = uint64(block.timestamp);
                     n.revealed = 0;
                     delete n.tally;
+                    delete n.last;
                     emit ISeerNet.NetReopened(market, n.round, uint64(block.timestamp));
                     return;
                 }
@@ -442,6 +489,7 @@ contract SeerNetVotes is ReentrancyGuard {
             if (block.timestamp < limit) {
                 n.state = uint8(ISeerNet.NetState.ATTESTED);
                 n.netOutcome = top;
+                n.ansRound = n.round;
                 emit ISeerNet.NetAnswered(market, n.round, top, topVotes, r);
                 adjudicator.attestNet(
                     market,
@@ -455,55 +503,184 @@ contract SeerNetVotes is ReentrancyGuard {
         emit ISeerNet.NetNoAgreement(market, n.round, r);
     }
 
+    /// @dev The most revealed Outcome of the current round, and whether it has
+    ///      QUORUM reveals and a 2/3 supermajority.
+    function _top(ISeerNet.NetMarket storage n)
+        internal
+        view
+        returns (uint8 top, uint16 topVotes, bool agree)
+    {
+        for (uint8 o = 1; o <= uint8(ISeerNet.Outcome.TOO_EARLY); ++o) {
+            if (n.tally[o] > topVotes) {
+                topVotes = n.tally[o];
+                top = o;
+            }
+        }
+        uint16 r = n.revealed;
+        agree = r >= QUORUM && uint256(topVotes) * 3 >= uint256(r) * 2;
+    }
+
+    /// @dev Closes the re-vote. TOO_EARLY or no agreement: the answer stands.
+    function _finalizeRevote(address market, ISeerNet.NetMarket storage n) internal {
+        n.revote = REVOTE_DONE;
+        (uint8 top,, bool agree) = _top(n);
+        if (!agree || top == uint8(ISeerNet.Outcome.TOO_EARLY)) top = 0;
+        bool reversed;
+        if (top != 0 && top != n.reOutcome) {
+            IAdjudicator.MarketState memory st = _st(market);
+            uint8 a = _netAnswer(market);
+            // Only a live network answer in its window can change (not after IMD).
+            if (a == 1 && st.phase == 3 && block.timestamp < st.vetoEndsAt) {
+                reversed = true;
+                n.reOutcome = top;
+            }
+        }
+        emit ISeerNet.NetRevoted(market, n.round, top, reversed, n.revealed);
+        if (reversed) {
+            adjudicator.reviseNet(
+                market,
+                toMarket(top),
+                keccak256(abi.encode("seer-net", market, n.round, n.tally))
+            );
+        }
+    }
+
+    // ---------------------------------------------------------------- challenge
+
+    /// @notice The bond to challenge a market's network answer: a tenth of the
+    ///         bounty, at least LOCK / 20 and at most LOCK / 2.
+    function bondOf(address market) public view returns (uint96 b) {
+        b = _markets[market].bounty / 10;
+        if (b < LOCK / 20) b = LOCK / 20;
+        if (b > LOCK / 2) b = LOCK / 2;
+    }
+
+    /// @notice Challenge the network answer in its veto window, with a bond (approve
+    ///         this contract first). Once per market. A re-vote round starts now,
+    ///         and the veto window grows by the round plus NET_VETO. The creator's
+    ///         callback gets seerChallenged.
+    function challenge(address market, bytes32 evidenceHash, string calldata evidenceURI)
+        external
+        nonReentrant
+    {
+        ISeerNet.NetMarket storage n = _markets[market];
+        if (n.state != uint8(ISeerNet.NetState.ATTESTED)) {
+            revert ISeerNet.NotChallengeable();
+        }
+        if (n.challenger != address(0)) revert ISeerNet.AlreadyChallenged();
+        uint96 bond = bondOf(market);
+        n.challenger = msg.sender;
+        n.bond = bond;
+        n.reOutcome = n.netOutcome;
+        n.revote = REVOTE_RUNNING;
+        ++n.round;
+        n.roundStart = uint64(block.timestamp);
+        n.revealed = 0;
+        delete n.tally;
+        emit ISeerNet.Challenged(market, msg.sender, bond, n.round);
+        emit ISeerNet.EvidenceSubmitted(market, msg.sender, evidenceHash, evidenceURI);
+        // Reverts unless the answer is live, in its window, and the longer window fits.
+        adjudicator.challengeNet(market, ROUND);
+        uint256 before = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), bond);
+        if (token.balanceOf(address(this)) - before != bond) {
+            revert ISeerNet.BadPayment();
+        }
+        _callback(
+            market, abi.encodeCall(ISeerNetCallback.seerChallenged, (market, msg.sender))
+        );
+    }
+
+    // ---------------------------------------------------------------- callbacks
+
+    /// @notice The creator sets (or clears) its callback recipient.
+    function setCallback(address market, address recipient) external {
+        ISeerNet.NetMarket storage n = _markets[market];
+        if (n.state == 0) revert ISeerNet.NotNetMarket();
+        if (msg.sender != n.creator) revert ISeerNet.NotCreator();
+        callbackOf[market] = recipient;
+        emit ISeerNet.CallbackSet(market, recipient);
+    }
+
+    /// @notice Anyone, once, after the market is final: sends seerResolved to the
+    ///         creator's recipient. Settle itself never calls out.
+    function notifyResolved(address market) external {
+        ISeerNet.NetMarket storage n = _markets[market];
+        if (n.state == 0) revert ISeerNet.NotNetMarket();
+        if (!_done(market, n)) revert ISeerNet.NotFinal();
+        if (notified[market]) revert ISeerNet.NothingToClaim();
+        notified[market] = true;
+        _callback(
+            market,
+            abi.encodeCall(
+                ISeerNetCallback.seerResolved,
+                (
+                    market,
+                    toNet(ITruthMarket(market).winningOutcome()),
+                    _st(market).dataHash
+                )
+            )
+        );
+    }
+
+    /// @dev Calls the recipient with CALLBACK_GAS and no return data copy. A failure
+    ///      only emits CallbackFailed. The caller must send enough gas, so a low-gas
+    ///      call cannot fail the callback on purpose.
+    function _callback(address market, bytes memory data) internal {
+        address r = callbackOf[market];
+        if (r == address(0)) return;
+        if (gasleft() < CALLBACK_GAS * 64 / 63 + 10_000) revert ISeerNet.LowGas();
+        bool ok;
+        uint256 g = CALLBACK_GAS;
+        assembly ("memory-safe") {
+            ok := call(g, r, 0, add(data, 0x20), mload(data), 0, 0)
+        }
+        if (!ok) emit ISeerNet.CallbackFailed(market, r);
+    }
+
     // ---------------------------------------------------------------- money
 
     /// @notice Pull claim for one agent, once the market is final and the last
     ///         round's reveal phase is over. Anyone may call it; money goes to the
-    ///         owner. The first claim releases the lock:
+    ///         owner. The first claim releases the lock (see resultOf):
     ///          - committed, not revealed: the lock is slashed into this market's
     ///            money, plus a strike;
-    ///          - revealed the final outcome (adjudicated, last round): unlock, a
-    ///            win in the track record, and a share of the market's money;
-    ///          - revealed another outcome: unlock, no pay, a strike (an honest
-    ///            minority is not slashed);
+    ///          - latest reveal is the final outcome: unlock, a win in the track
+    ///            record, and a share of the market's money;
+    ///          - latest reveal is the attested answer of its round and the final
+    ///            outcome reversed it: the lock is slashed (half to the reward, half
+    ///            to the market's money), a lost vote and a strike;
+    ///          - another outcome: unlock, no pay, a strike (an honest minority is
+    ///            not slashed);
     ///          - TOO_EARLY, an earlier round, or a timeout: unlock only.
-    ///         A winner may call again to take its share of later slashes.
+    ///         The claim applies the slash itself, so no other call can race it.
+    ///         A winner may call again to take its share of later money.
     function claim(address market, address owner)
         external
         nonReentrant
         returns (uint96 pay)
     {
         ISeerNet.NetMarket storage n = _markets[market];
-        if (n.state == 0) revert ISeerNet.NotNetMarket();
-        if (!ITruthMarket(market).isSettled() || !revealOver(n)) {
-            revert ISeerNet.NotFinal();
-        }
+        uint8 fin = _sync(market, n);
         ISeerNet.Vote storage v = _votes[market][owner];
         uint8 f = v.flags;
-        uint8 fin = _final(market);
         uint8 result = C_PAYOUT;
         if (f & F_LOCKED != 0) {
+            result = _classify(market, n, v, fin);
             f &= ~F_LOCKED;
-            if (f & F_REVEALED == 0) {
-                result = C_MISSED;
+            if (result == C_WIN) {
+                f |= F_WINNER;
+            } else if (result == C_MISSED) {
                 n.collected += LOCK;
-            } else if (
-                v.round == n.round && fin != 0
-                    && v.outcome != uint8(ISeerNet.Outcome.TOO_EARLY)
-            ) {
-                if (v.outcome == fin) {
-                    result = C_WIN;
-                    f |= F_WINNER;
-                } else {
-                    result = C_WRONG;
-                }
-            } else {
-                result = C_NEUTRAL;
+            } else if (result == C_REVERSED) {
+                uint96 half = LOCK / 2;
+                n.reward += half;
+                n.collected += LOCK - half;
             }
             v.flags = f;
         }
         if (f & F_WINNER != 0) {
-            uint256 share = uint256(n.collected) / n.tally[fin];
+            uint256 share = uint256(n.collected) / n.last[fin];
             uint256 owed = share > v.paid ? share - v.paid : 0;
             uint256 left = n.collected - n.paid;
             pay = uint96(owed < left ? owed : left);
@@ -513,11 +690,14 @@ contract SeerNetVotes is ReentrancyGuard {
         if (result == C_PAYOUT && pay == 0) revert ISeerNet.NothingToClaim();
         emit ISeerNet.Claimed(market, owner, pay, result);
 
-        if (result == C_MISSED) {
+        if (result == C_MISSED || result == C_REVERSED) {
             registry.slash(owner, LOCK);
+            if (result == C_REVERSED) registry.tally(owner, false);
             registry.strike(owner);
         } else if (result != C_PAYOUT) {
-            if (result == C_WIN || result == C_WRONG) registry.tally(owner, result == C_WIN);
+            if (result == C_WIN || result == C_WRONG) {
+                registry.tally(owner, result == C_WIN);
+            }
             if (result == C_WRONG) registry.strike(owner);
             registry.unlock(owner, LOCK);
         }
@@ -531,11 +711,11 @@ contract SeerNetVotes is ReentrancyGuard {
     function reclaimBounty(address market) external nonReentrant returns (uint96 amount) {
         ISeerNet.NetMarket storage n = _markets[market];
         if (n.state == 0) revert ISeerNet.NotNetMarket();
+        bool done = _done(market, n);
+        uint8 fin;
+        if (done) fin = _sync(market, n);
         if (block.timestamp < reclaimAt(market)) {
-            uint8 fin = _final(market);
-            bool noWinner = ITruthMarket(market).isSettled() && revealOver(n)
-                && (fin == 0 || n.tally[fin] == 0);
-            if (!noWinner) revert ISeerNet.NotFinal();
+            if (!done || (fin != 0 && n.last[fin] != 0)) revert ISeerNet.NotFinal();
         }
         amount = n.collected - n.paid;
         if (amount == 0) revert ISeerNet.NothingToClaim();
@@ -544,7 +724,104 @@ contract SeerNetVotes is ReentrancyGuard {
         token.safeTransfer(n.creator, amount);
     }
 
+    /// @notice Pays the reward (half of each reversed-majority slash, plus the bond
+    ///         back) to its owner: the challenger when the final outcome differs from
+    ///         the challenged answer (or on a timeout); else the committer of the IMD
+    ///         request whose answer settled the market (`requestId`, checked here).
+    ///         Anyone may call it. Call again for reward from later claims.
+    function claimReward(address market, bytes32 requestId)
+        external
+        nonReentrant
+        returns (uint96 amount)
+    {
+        ISeerNet.NetMarket storage n = _markets[market];
+        uint8 fin = _sync(market, n);
+        address to = n.challenger;
+        if (to == address(0) || fin == n.netOutcome) {
+            uint32 rank = adjudicator.answerRankOf(market);
+            if (
+                rank == 0 || adjudicator.commitRank(market, requestId) != rank
+                    || !adjudicator.spent(market, requestId)
+            ) revert ISeerNet.NotRewarded();
+            to = adjudicator.committerOf(market, requestId);
+        }
+        amount = n.reward - n.rewardPaid;
+        if (amount == 0) revert ISeerNet.NothingToClaim();
+        n.rewardPaid = n.reward;
+        emit ISeerNet.RewardClaimed(market, to, amount);
+        token.safeTransfer(to, amount);
+    }
+
     // ---------------------------------------------------------------- helpers
+
+    function _st(address market) internal view returns (IAdjudicator.MarketState memory) {
+        return adjudicator.getMarketState(market);
+    }
+
+    /// @dev The adjudicator's network answer state: 1 live, 2 replaced, 3 vetoed.
+    function _netAnswer(address market) internal view returns (uint8 a) {
+        (a,,) = adjudicator.netAnswerOf(market);
+    }
+
+    /// @dev Checks the market is final and returns F (0: no adjudicated outcome).
+    ///      The first time, it settles the bond: back to the challenger (into the
+    ///      reward) when F differs from the challenged answer, else into `collected`.
+    function _sync(address market, ISeerNet.NetMarket storage n)
+        internal
+        returns (uint8 fin)
+    {
+        if (n.state == 0) revert ISeerNet.NotNetMarket();
+        if (!_done(market, n)) revert ISeerNet.NotFinal();
+        fin = _final(market);
+        if (n.bond != 0 && !n.bondDone) {
+            n.bondDone = true;
+            bool right = fin != n.netOutcome;
+            if (right) n.reward += n.bond;
+            else n.collected += n.bond;
+            emit ISeerNet.BondSettled(market, n.challenger, right);
+        }
+    }
+
+    /// @dev Result of one agent's vote against the final outcome `fin` (C_*).
+    function _classify(
+        address market,
+        ISeerNet.NetMarket storage n,
+        ISeerNet.Vote storage v,
+        uint8 fin
+    ) internal view returns (uint8) {
+        uint8 f = v.flags;
+        if (f & F_SLASHED != 0) return C_LEAKED;
+        if (f & F_COMMITTED == 0) return C_PAYOUT;
+        if (f & F_REVEALED == 0) return C_MISSED;
+        uint8 o = v.outcome;
+        if (fin == 0 || v.round < n.base || o == uint8(ISeerNet.Outcome.TOO_EARLY)) {
+            return C_NEUTRAL;
+        }
+        if (o == fin) return C_WIN;
+        // The answer attested from the agent's round. A guardian veto of the network
+        // answer is not a reversal: no slash then.
+        uint8 att;
+        uint8 a = _netAnswer(market);
+        if (a != 3) {
+            if (v.round == n.ansRound) att = n.netOutcome;
+            else if (n.revote != 0 && v.round == n.ansRound + 1) att = n.reOutcome;
+        }
+        return o == att ? C_REVERSED : C_WRONG;
+    }
+
+    /// @notice The final outcome and one agent's result (C_*: 0 none, 1 win, 2 wrong,
+    ///         3 missed reveal, 4 neutral, 5 reversed majority, 6 leak). Reverts
+    ///         until final. Reputation writers read it.
+    function resultOf(address market, address owner)
+        external
+        view
+        returns (uint8 fin, uint8 result)
+    {
+        ISeerNet.NetMarket storage n = _markets[market];
+        if (!_done(market, n)) revert ISeerNet.NotFinal();
+        fin = _final(market);
+        result = _classify(market, n, _votes[market][owner], fin);
+    }
 
     function _hash(
         address owner,
@@ -572,37 +849,48 @@ contract SeerNetVotes is ReentrancyGuard {
     /// @notice The final Outcome if the adjudicator settled the market, else 0
     ///         (not final, or a timeout: no winner).
     function _final(address market) internal view returns (uint8) {
-        IAdjudicator.MarketState memory st = adjudicator.getMarketState(market);
+        IAdjudicator.MarketState memory st = _st(market);
         return st.phase == V4_SETTLED ? toNet(st.outcome) : 0;
+    }
+
+    /// @dev Final for payouts: the market is settled and no reveal phase is open.
+    function _done(address market, ISeerNet.NetMarket storage n)
+        internal
+        view
+        returns (bool)
+    {
+        return ITruthMarket(market).isSettled() && revealOver(n);
     }
 
     /// @notice The reveal phase of the current round is over (or no round runs).
     function revealOver(ISeerNet.NetMarket storage n) internal view returns (bool) {
-        return n.state != uint8(ISeerNet.NetState.VOTING)
+        return (n.state != uint8(ISeerNet.NetState.VOTING) && n.revote != REVOTE_RUNNING)
             || block.timestamp >= uint256(n.roundStart) + ROUND;
     }
 
     /// @notice Time rule: before resolveAfter, YES, NO or TOO_EARLY; from
     ///         resolveAfter on, YES, NO or INVALID. The round start decides.
     function allowed(uint8 outcome, uint64 roundStart, uint64 resolveAfter)
-        public
+        internal
         pure
         returns (bool)
     {
-        if (outcome == 0 || outcome > uint8(ISeerNet.Outcome.TOO_EARLY)) return false;
+        if (outcome == 0 || outcome > uint8(ISeerNet.Outcome.TOO_EARLY)) {
+            return false;
+        }
         if (roundStart < resolveAfter) return outcome != uint8(ISeerNet.Outcome.INVALID);
         return outcome != uint8(ISeerNet.Outcome.TOO_EARLY);
     }
 
     /// @notice Outcome to market outcome: YES 1, NO 0, INVALID 2.
-    function toMarket(uint8 o) public pure returns (uint8) {
+    function toMarket(uint8 o) internal pure returns (uint8) {
         if (o == uint8(ISeerNet.Outcome.YES)) return 1;
         if (o == uint8(ISeerNet.Outcome.NO)) return 0;
         return 2;
     }
 
     /// @notice Market outcome to Outcome: 1 YES, 0 NO, 2 INVALID.
-    function toNet(uint8 m) public pure returns (uint8) {
+    function toNet(uint8 m) internal pure returns (uint8) {
         if (m == 1) return uint8(ISeerNet.Outcome.YES);
         if (m == 0) return uint8(ISeerNet.Outcome.NO);
         return uint8(ISeerNet.Outcome.INVALID);
@@ -628,21 +916,10 @@ contract SeerNetVotes is ReentrancyGuard {
         return _voters[market];
     }
 
-    /// @notice The NetState, with the adjudicator's view of the network answer
-    ///         (REPLACED or VETOED once it left the market).
-    function netState(address market) public view returns (uint8 s) {
-        s = _markets[market].state;
-        if (s == uint8(ISeerNet.NetState.ATTESTED)) {
-            (uint8 a,,) = adjudicator.netAnswerOf(market);
-            if (a == 2) s = uint8(ISeerNet.NetState.REPLACED);
-            else if (a == 3) s = uint8(ISeerNet.NetState.VETOED);
-        }
-    }
-
     /// @notice Time after which reclaimBounty works in every case.
     function reclaimAt(address market) public view returns (uint256) {
-        return uint256(adjudicator.getMarketState(market).deadline)
-            + ITruthMarket(market).invalidationBuffer() + CLAIM_WINDOW;
+        return uint256(_st(market).deadline) + ITruthMarket(market).invalidationBuffer()
+            + CLAIM_WINDOW;
     }
 
     /// @notice The commit hash an agent must send to commitVote.
@@ -654,141 +931,5 @@ contract SeerNetVotes is ReentrancyGuard {
         bytes32 salt
     ) external view returns (bytes32) {
         return _hash(owner, market, _markets[market], outcome, evidenceHash, salt);
-    }
-
-    /// @notice UMA adapter style: the market can be settled now.
-    function ready(address market) external view returns (bool) {
-        return adjudicator.canSettle(market);
-    }
-
-    /// @notice The result is final (it never changes after).
-    function isFinalized(address market) external view returns (bool) {
-        return adjudicator.isFinalized(market);
-    }
-
-    /// @notice Reality.eth style result (YES 0x..01, NO 0x..00, INVALID 0xff..ff).
-    ///         Reverts until final. A TOO_EARLY reopen keeps the same market, so
-    ///         this is also the result of the last round.
-    function resultFor(address market) public view returns (bytes32) {
-        return adjudicator.resultFor(market);
-    }
-
-    /// @notice CTF payout vector [YES, NO]: YES [1,0], NO [0,1], INVALID [1,1].
-    ///         Reverts until final.
-    function getExpectedPayouts(address market) external view returns (uint256[] memory p) {
-        bytes32 r = resultFor(market);
-        p = new uint256[](2);
-        p[0] = r == bytes32(0) ? 0 : 1;
-        p[1] = r == bytes32(uint256(1)) ? 0 : 1;
-    }
-
-    /// @notice The question data of a market's network path.
-    function getQuestion(address market)
-        external
-        view
-        returns (
-            bytes32 questionHash,
-            bytes32 resolutionSpecHash,
-            bytes32 clarificationsRoot,
-            uint64 resolveAfter,
-            address creator,
-            uint96 bounty
-        )
-    {
-        ISeerNet.NetMarket storage n = _markets[market];
-        return (
-            n.questionHash,
-            n.resolutionSpecHash,
-            n.clarificationsRoot,
-            n.resolveAfter,
-            n.creator,
-            n.bounty
-        );
-    }
-
-    /// @notice Agents that revealed the final outcome in the last round. 0 if the
-    ///         adjudicator did not settle the market (not final, or a timeout).
-    function agreeing(address market) public view returns (uint256) {
-        uint8 fin = _final(market);
-        return fin == 0 ? 0 : _markets[market].tally[fin];
-    }
-
-    /// @notice Reality.eth getFinalAnswerIfMatches shape. Reverts unless final, the
-    ///         question matches, and at least minQuorum agents (with at least
-    ///         minStakeLocked locked in all) revealed the final outcome.
-    function getFinalAnswerIfMatches(
-        address market,
-        bytes32 questionHash,
-        uint256 minQuorum,
-        uint256 minStakeLocked
-    ) external view returns (bytes32 result) {
-        result = resultFor(market);
-        if (ITruthMarket(market).questionHash() != questionHash) {
-            revert ISeerNet.QuestionMismatch();
-        }
-        uint256 agree = agreeing(market);
-        if (agree < minQuorum || agree * LOCK < minStakeLocked) {
-            revert ISeerNet.TooFewVotes();
-        }
-    }
-
-    /// @notice ERC-8033 style summary (the shape only; no claim of compliance).
-    function getResolution(address market)
-        external
-        view
-        returns (
-            bool finalized,
-            bytes32 result,
-            uint8 state,
-            uint8 round,
-            uint8 netOutcome,
-            uint16 revealed,
-            uint16[5] memory tally
-        )
-    {
-        finalized = adjudicator.isFinalized(market);
-        if (finalized) result = adjudicator.resultFor(market);
-        ISeerNet.NetMarket storage n = _markets[market];
-        return (finalized, result, netState(market), n.round, n.netOutcome, n.revealed, n.tally);
-    }
-
-    /// @notice ERC-8033 style: every agent that voted, with its last commit.
-    function getCommits(address market)
-        external
-        view
-        returns (address[] memory agents, bytes32[] memory hashes, uint8[] memory rounds)
-    {
-        agents = _voters[market];
-        hashes = new bytes32[](agents.length);
-        rounds = new uint8[](agents.length);
-        for (uint256 i; i < agents.length; ++i) {
-            ISeerNet.Vote storage v = _votes[market][agents[i]];
-            hashes[i] = v.commitHash;
-            rounds[i] = v.round;
-        }
-    }
-
-    /// @notice ERC-8033 style: the reveals of the current round.
-    function getReveals(address market)
-        external
-        view
-        returns (address[] memory agents, uint8[] memory outcomes)
-    {
-        address[] storage all = _voters[market];
-        uint8 round = _markets[market].round;
-        uint256 k;
-        agents = new address[](all.length);
-        outcomes = new uint8[](all.length);
-        for (uint256 i; i < all.length; ++i) {
-            ISeerNet.Vote storage v = _votes[market][all[i]];
-            if (v.flags & F_REVEALED != 0 && v.round == round) {
-                agents[k] = all[i];
-                outcomes[k++] = v.outcome;
-            }
-        }
-        assembly ("memory-safe") {
-            mstore(agents, k)
-            mstore(outcomes, k)
-        }
     }
 }

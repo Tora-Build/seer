@@ -531,7 +531,7 @@ contract SeerNetAdjudicatorTest is NetBase {
         // the others vote again with the same lock
         _commit(agents[0], TOO_EARLY);
         assertEq(reg.lockedBy(address(votes), agents[0]), LOCK);
-        (address[] memory ca,, uint8[] memory rounds) = votes.getCommits(m);
+        (address[] memory ca,, uint8[] memory rounds) = lens.getCommits(m);
         assertEq(ca.length, 4);
         assertEq(rounds[0], 1);
         assertEq(rounds[1], 0);
@@ -683,10 +683,16 @@ contract SeerNetAdjudicatorTest is NetBase {
         _settle();
         votes.claim(m, agents[3]);
         assertEq(usdg.balanceOf(agents[3]), BOUNTY);
+        // The YES majority was reversed by the IMD override: its locks are slashed
+        // by the claim itself (half to the IMD committer, half to the winners).
         votes.claim(m, agents[0]);
         assertEq(usdg.balanceOf(agents[0]), 0);
         assertEq(reg.strikesInWindow(agents[0]), 1);
-        assertEq(_free(agents[0]), MIN);
+        assertEq(_free(agents[0]), MIN - LOCK);
+        votes.claim(m, agents[3]);
+        assertEq(usdg.balanceOf(agents[3]), BOUNTY + LOCK / 2);
+        votes.claimReward(m, "c-1");
+        assertEq(usdg.balanceOf(STRANGER), LOCK / 2);
     }
 
     /// Timeout: no winner; everyone is unlocked; the creator reclaims at once.
@@ -698,7 +704,7 @@ contract SeerNetAdjudicatorTest is NetBase {
         adj.dispute(m); // back to ACTIVE; nobody pays IMD
         vm.warp(DEADLINE + BUF);
         NetMockMarket(m).invalidate();
-        assertEq(votes.resultFor(m), bytes32(type(uint256).max));
+        assertEq(lens.resultFor(m), bytes32(type(uint256).max));
         votes.claim(m, agents[0]);
         votes.claim(m, agents[2]);
         assertEq(usdg.balanceOf(agents[0]), 0);
@@ -773,35 +779,35 @@ contract SeerNetAdjudicatorTest is NetBase {
     function test_reads() public {
         _open(BOUNTY);
         vm.expectRevert(ISeerNet.NotFinal.selector);
-        votes.resultFor(m);
+        lens.resultFor(m);
         vm.expectRevert(ISeerNet.NotFinal.selector);
-        votes.getExpectedPayouts(m);
-        assertFalse(votes.isFinalized(m));
+        lens.getExpectedPayouts(m);
+        assertFalse(lens.isFinalized(m));
         _round(_outs5(YES, YES, YES, NO, 0));
         votes.finalize(m);
-        assertFalse(votes.ready(m));
+        assertFalse(lens.ready(m));
         vm.warp(adj.getMarketState(m).vetoEndsAt);
-        assertTrue(votes.ready(m));
+        assertTrue(lens.ready(m));
         adj.settle(m);
-        assertTrue(votes.isFinalized(m));
-        assertEq(votes.resultFor(m), bytes32(uint256(1)));
-        uint256[] memory p = votes.getExpectedPayouts(m);
+        assertTrue(lens.isFinalized(m));
+        assertEq(lens.resultFor(m), bytes32(uint256(1)));
+        uint256[] memory p = lens.getExpectedPayouts(m);
         assertEq(p[0], 1);
         assertEq(p[1], 0);
         bytes32 qh = keccak256(bytes(SQF));
-        assertEq(votes.getFinalAnswerIfMatches(m, qh, 3, 3 * LOCK), bytes32(uint256(1)));
+        assertEq(lens.getFinalAnswerIfMatches(m, qh, 3, 3 * LOCK), bytes32(uint256(1)));
         vm.expectRevert(ISeerNet.TooFewVotes.selector);
-        votes.getFinalAnswerIfMatches(m, qh, 4, 0);
+        lens.getFinalAnswerIfMatches(m, qh, 4, 0);
         vm.expectRevert(ISeerNet.QuestionMismatch.selector);
-        votes.getFinalAnswerIfMatches(m, bytes32(0), 0, 0);
-        (bytes32 q, bytes32 spec,, uint64 ra, address cr, uint96 b) = votes.getQuestion(m);
+        lens.getFinalAnswerIfMatches(m, bytes32(0), 0, 0);
+        (bytes32 q, bytes32 spec,, uint64 ra, address cr, uint96 b) = lens.getQuestion(m);
         assertEq(q, qh);
         assertEq(spec, SPEC);
         assertEq(ra, DEADLINE);
         assertEq(cr, CREATOR);
         assertEq(b, BOUNTY);
         (bool fin, bytes32 res, uint8 st, uint8 round, uint8 no, uint16 rv, uint16[5] memory t) =
-            votes.getResolution(m);
+            lens.getResolution(m);
         assertTrue(fin);
         assertEq(res, bytes32(uint256(1)));
         assertEq(st, uint8(ISeerNet.NetState.ATTESTED));
@@ -810,13 +816,13 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(rv, 4);
         assertEq(t[YES], 3);
         assertEq(t[NO], 1);
-        (address[] memory ca, bytes32[] memory ch,) = votes.getCommits(m);
+        (address[] memory ca, bytes32[] memory ch,) = lens.getCommits(m);
         assertEq(ca.length, 4);
         assertEq(ch[0], votes.voteOf(m, agents[0]).commitHash);
-        (address[] memory ra2, uint8[] memory ro) = votes.getReveals(m);
+        (address[] memory ra2, uint8[] memory ro) = lens.getReveals(m);
         assertEq(ra2.length, 4);
         assertEq(ro[3], NO);
-        assertEq(adj.resultFor(m), votes.resultFor(m));
+        assertEq(adj.resultFor(m), lens.resultFor(m));
     }
 
     function test_reads_payoutVectors() public {
@@ -824,10 +830,10 @@ contract SeerNetAdjudicatorTest is NetBase {
         _round(_outs(NO, NO, NO));
         votes.finalize(m);
         _settle();
-        uint256[] memory p = votes.getExpectedPayouts(m);
+        uint256[] memory p = lens.getExpectedPayouts(m);
         assertEq(p[0], 0);
         assertEq(p[1], 1);
-        assertEq(votes.resultFor(m), bytes32(0));
+        assertEq(lens.resultFor(m), bytes32(0));
     }
 
     // ─── timeline ──────────────────────────────────────────────────
@@ -873,6 +879,8 @@ contract SeerNetAdjudicatorTest is NetBase {
         }
         ISeerNet.NetMarket memory n = votes.netMarket(m);
         assertLe(n.paid, n.collected);
-        assertEq(usdg.balanceOf(address(votes)), n.collected - n.paid);
+        assertEq(
+            usdg.balanceOf(address(votes)), n.collected - n.paid + n.reward - n.rewardPaid
+        );
     }
 }

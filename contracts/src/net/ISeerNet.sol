@@ -60,6 +60,17 @@ interface ISeerNet {
         bytes32 questionHash;
         bytes32 resolutionSpecHash;
         bytes32 clarificationsRoot;
+        // net-4: challenge, re-vote and payout records.
+        uint16[5] last; // agents whose latest reveal (round >= base) is this Outcome
+        uint8 base; // first round that counts for payouts (the round after a reopen)
+        uint8 ansRound; // round that gave the network answer
+        uint8 reOutcome; // network answer that stands after the re-vote
+        uint8 revote; // 0 none, 1 running, 2 done
+        bool bondDone; // the bond went to the challenger's reward or to `collected`
+        address challenger;
+        uint96 bond;
+        uint96 reward; // for the challenger (if right) or the IMD override committer
+        uint96 rewardPaid;
     }
 
     /// @notice One agent's vote on one market (keyed by the registry owner).
@@ -112,6 +123,29 @@ interface ISeerNet {
         address indexed market, address indexed owner, uint96 paid, uint8 result
     );
     event BountyReclaimed(address indexed market, address indexed to, uint96 amount);
+    /// @notice A bonded challenge of the network answer. A re-vote round starts.
+    event Challenged(
+        address indexed market, address indexed challenger, uint96 bond, uint8 round
+    );
+    /// @notice The re-vote result. outcome 0: no agreement, the answer stands.
+    event NetRevoted(
+        address indexed market, uint8 round, uint8 outcome, bool reversed, uint16 revealed
+    );
+    /// @notice An IMD answer replaced the network answer. The market settles on it
+    ///         at `appliesAt` (the IMD answer's veto window is the safety period).
+    event OverrideFlagged(
+        address indexed market, uint8 netOutcome, uint8 imdOutcome, uint64 appliesAt
+    );
+    event BondSettled(address indexed market, address indexed challenger, bool right);
+    event RewardClaimed(address indexed market, address indexed to, uint96 amount);
+    event CallbackSet(address indexed market, address recipient);
+    event CallbackFailed(address indexed market, address recipient);
+    event ReputationPublished(
+        address indexed market, address indexed owner, uint256 agentId, int128 value
+    );
+    event ReputationSkipped(
+        address indexed market, address indexed owner, uint256 agentId
+    );
 
     // ---------------------------------------------------------------- errors
 
@@ -137,4 +171,9 @@ interface ISeerNet {
     error TooFewVotes();
     error NotAdjudicator();
     error NotNetVotes();
+    error AlreadyChallenged();
+    error NotChallengeable();
+    error NotRewarded();
+    error LowGas();
+    error BadConfig();
 }

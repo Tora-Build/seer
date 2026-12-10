@@ -10,6 +10,7 @@ import {SeerAgentRegistry} from "src/net/SeerAgentRegistry.sol";
 import {ISeerNet} from "src/net/ISeerNet.sol";
 import {SeerNetAdjudicator} from "src/net/SeerNetAdjudicator.sol";
 import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
+import {SeerNetLens} from "src/net/SeerNetLens.sol";
 
 /// @notice MockTruthMarket plus the core's permissionless timeout: at or after
 ///         deadline + buffer, anyone ends the market INVALID.
@@ -63,6 +64,7 @@ abstract contract NetBase is Test {
     SeerAgentRegistry internal reg;
     SeerNetAdjudicator internal adj;
     SeerNetVotes internal votes;
+    SeerNetLens internal lens;
     uint64 internal DEADLINE;
     address internal m;
     address[] internal agents;
@@ -71,8 +73,9 @@ abstract contract NetBase is Test {
         vm.warp(1_800_000_000);
         usdg = _newToken();
         reg = new SeerAgentRegistry(usdg, address(0), MIN, LOCK, 1 days, 2 days, 3, 30 days, 7 days);
-        adj = new SeerNetAdjudicator(address(this), VETO, GUARD, FEES, vm.addr(PK), 86400, reg);
+        adj = new SeerNetAdjudicator(address(this), VETO, GUARD, FEES, vm.addr(PK), 86400, NET_VETO, reg);
         votes = adj.votes();
+        lens = new SeerNetLens(votes);
         address[] memory s = new address[](1);
         s[0] = address(votes);
         reg.bindSlashers(s);
@@ -206,7 +209,7 @@ abstract contract NetBase is Test {
     }
 
     function _state() internal view returns (uint8) {
-        return votes.netState(m);
+        return lens.netState(m);
     }
 
     function _free(address a) internal view returns (uint96) {

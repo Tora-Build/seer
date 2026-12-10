@@ -10,6 +10,7 @@ import {ISeerNet} from "src/net/ISeerNet.sol";
 import {SeerAgentRegistry} from "src/net/SeerAgentRegistry.sol";
 import {SeerNetAdjudicator} from "src/net/SeerNetAdjudicator.sol";
 import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
+import {MockUSDG} from "test/net/Mocks.sol";
 
 /// @notice Drives two network markets with random calls from agents, strangers and
 ///         the guardian. A call that reverts is skipped (try/catch).
@@ -167,6 +168,39 @@ contract NetHandler is Test {
         } catch {}
     }
 
+    /// A bonded challenge from one funded challenger (once per market).
+    function challenge(uint256 mk) external {
+        address c = address(0xC4A1);
+        MockUSDG(address(votes.token())).mint(c, 100e6);
+        vm.startPrank(c);
+        votes.token().approve(address(votes), type(uint256).max);
+        try votes.challenge(_m(mk), bytes32(0), "") {
+            ok["challenge"]++;
+        } catch {}
+        vm.stopPrank();
+    }
+
+    /// A whole challenge path in one call: a round, finalize, a challenge, a
+    /// re-vote round, finalize. This reaches the challenge states often.
+    function challengeFlow(uint256 mk, uint256 seed) external {
+        address m = _m(mk);
+        this.round(mk, seed, 7);
+        try votes.finalize(m) {
+            ok["finalize"]++;
+        } catch {}
+        this.challenge(mk);
+        this.round(mk, uint256(keccak256(abi.encode(seed))), seed % 8);
+        try votes.finalize(m) {
+            ok["finalize"]++;
+        } catch {}
+    }
+
+    function reward(uint256 mk, uint256 id) external {
+        try votes.claimReward(_m(mk), bytes32(bound(id, 1, nextId + 1))) {
+            ok["reward"]++;
+        } catch {}
+    }
+
     function reclaim(uint256 mk) external {
         try votes.reclaimBounty(_m(mk)) {
             ok["reclaim"]++;
@@ -239,7 +273,7 @@ contract SeerNetInvariantTest is NetBase {
     }
 
     function _result(address mk) internal view returns (bool ok, bytes32 r) {
-        try votes.resultFor(mk) returns (bytes32 x) {
+        try lens.resultFor(mk) returns (bytes32 x) {
             return (true, x);
         } catch {
             return (false, bytes32(0));
@@ -278,9 +312,12 @@ contract SeerNetInvariantTest is NetBase {
         for (uint256 i; i < mks.length; ++i) {
             ISeerNet.NetMarket memory n = votes.netMarket(mks[i]);
             assertLe(n.paid, n.collected);
-            owed += n.collected - n.paid;
+            assertLe(n.rewardPaid, n.reward);
+            owed += n.collected - n.paid + n.reward - n.rewardPaid;
+            if (!n.bondDone) owed += n.bond;
         }
-        assertGe(usdg.balanceOf(address(votes)), owed);
+        // Exact: no money is lost or made (leak rewards leave at once).
+        assertEq(usdg.balanceOf(address(votes)), owed);
     }
 
     function invariant_locksMatchVotes() public view {
@@ -304,6 +341,21 @@ contract SeerNetInvariantTest is NetBase {
         }
     }
 
+    /// The handler's challenge path works from a fresh market (unanimous YES, then a
+    /// re-vote).
+    function test_handlerReachesChallenge() public {
+        uint256 snap = vm.snapshotState();
+        for (uint256 seed = 3; seed < 40; ++seed) {
+            handler.challengeFlow(0, seed);
+            if (handler.ok("challenge") == 1) break;
+            vm.revertToState(snap);
+        }
+        assertEq(handler.ok("challenge"), 1);
+        assertEq(votes.netMarket(m).revote, 2);
+        invariant_marketSolvent();
+        invariant_locksMatchVotes();
+    }
+
     /// Shows that runs do real work: calls the contracts accepted (see -vv).
     function afterInvariant() public view {
         console.log(
@@ -315,7 +367,9 @@ contract SeerNetInvariantTest is NetBase {
                 " settle ", vm.toString(handler.ok("settle")),
                 " claim ", vm.toString(handler.ok("claim")),
                 " leak ", vm.toString(handler.ok("leak")),
-                " reclaim ", vm.toString(handler.ok("reclaim"))
+                " reclaim ", vm.toString(handler.ok("reclaim")),
+                " challenge ", vm.toString(handler.ok("challenge")),
+                " reward ", vm.toString(handler.ok("reward"))
             )
         );
     }

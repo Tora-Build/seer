@@ -29,12 +29,25 @@ import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
  *   - A guardian veto of the network answer sends the market back to ACTIVE, and
  *     the IMD path goes on. A veto of an IMD answer is final, as in V4.
  *
- *  Not here yet (net-4): the bonded challenge and re-vote, the flagged IMD override
- *  with a safety period, slashing of an overturned majority, reputation writes.
+ *  Challenge (net-4): in the NET_VETO window anyone may post a bond on `votes`
+ *  (SeerNetVotes.challenge). `votes` then extends the veto window here
+ *  (challengeNet) for one re-vote round plus one more NET_VETO window. A re-vote
+ *  supermajority for another outcome replaces the network answer (reviseNet). In
+ *  the whole extended window an IMD answer may still replace it: IMD is the last
+ *  step.
+ *
+ *  IMD override: when an IMD answer replaces the network answer, OverrideFlagged
+ *  is emitted. The market settles on it only after the IMD answer's veto window
+ *  (vetoPeriod, at least SAFETY_PERIOD): this is the safety period, and the
+ *  guardian may veto the IMD answer in it.
  */
 contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
-    /// @notice Veto window of a network answer. IMD may replace it in this window.
-    uint64 public constant NET_VETO = 24 hours;
+    /// @notice Shortest IMD veto window (the safety period of an IMD override).
+    uint64 public constant SAFETY_PERIOD = 1 hours;
+
+    /// @notice Veto and challenge window of a network answer. In it, IMD may replace
+    ///         the answer and anyone may challenge it. Use 2 hours or more on mainnet.
+    uint64 public immutable NET_VETO;
 
     /// @dev netAnswerOf state values.
     uint8 internal constant NET_LIVE = 1; // the network answer is the attested one
@@ -62,6 +75,7 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
         address resolutionRecipient_,
         address attester_,
         uint64 maxValidity_,
+        uint64 challengeWindow_,
         ISeerAgentRegistry registry_
     )
         SeerIMDAdjudicatorV4(
@@ -73,7 +87,12 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
             maxValidity_
         )
     {
-        require(address(registry_) != address(0), InvalidPolicy());
+        require(
+            address(registry_) != address(0) && challengeWindow_ != 0
+                && vetoPeriod_ >= SAFETY_PERIOD,
+            InvalidPolicy()
+        );
+        NET_VETO = challengeWindow_;
         registry = registry_;
         votes = new SeerNetVotes(registry_);
     }
@@ -128,6 +147,38 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
         _attest(market, outcome, digest, NET_VETO);
     }
 
+    /// @notice `votes` extends the veto window of a live network answer after a
+    ///         challenge: `extra` (the re-vote round) plus NET_VETO from now. The new
+    ///         end must leave SETTLE_MARGIN before the timeout. Settle waits for it,
+    ///         and IMD commits stay open until it.
+    function challengeNet(address market, uint64 extra) external {
+        MarketState storage st = _liveNet(market);
+        _requireAnswerable(market, extra + NET_VETO);
+        st.vetoEndsAt = uint64(block.timestamp) + extra + NET_VETO;
+    }
+
+    /// @notice `votes` replaces the network answer with the re-vote's answer. The
+    ///         veto window keeps its end, so IMD may still replace the new answer.
+    function reviseNet(address market, uint8 outcome, bytes32 digest) external {
+        MarketState storage st = _liveNet(market);
+        require(outcome <= OUTCOME_INVALID, ISeerNet.WrongPhase());
+        netAnswerOf[market].outcome = outcome;
+        uint64 window = st.vetoEndsAt - uint64(block.timestamp);
+        ITruthMarket(market).veto();
+        _attest(market, outcome, digest, window);
+    }
+
+    /// @dev Only `votes`; the network answer is attested and in its veto window.
+    function _liveNet(address market) internal view returns (MarketState storage st) {
+        require(msg.sender == address(votes), ISeerNet.NotNetVotes());
+        st = _markets[market];
+        require(
+            netAnswerOf[market].state == NET_LIVE && st.phase == ATTESTED
+                && block.timestamp < st.vetoEndsAt,
+            ISeerNet.NotChallengeable()
+        );
+    }
+
     /// @notice Last time (exclusive) a network answer can be attested.
     function netLimit(address market) external view returns (uint256) {
         return _limit(market, NET_VETO);
@@ -140,7 +191,8 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
     function _commitOpen(address market) internal view override returns (bool) {
         MarketState storage st = _markets[market];
         return super._commitOpen(market)
-            || (netAnswerOf[market].state == NET_LIVE && st.phase == ATTESTED
+            || (netAnswerOf[market].state == NET_LIVE
+                && st.phase == ATTESTED
                 && block.timestamp < st.vetoEndsAt);
     }
 
@@ -159,10 +211,17 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
         }
     }
 
-    /// @dev The IMD answer that replaced the network answer: note if it differs.
+    /// @dev The IMD answer that replaced the network answer: note if it differs, and
+    ///      flag the override. It applies when its veto window ends (settle).
     function _recordAnswer(address market, uint256 answer) internal override {
         NetAnswer storage a = netAnswerOf[market];
-        if (a.state == NET_REPLACED) a.overturned = _outcomeOf(answer) != a.outcome;
+        if (a.state == NET_REPLACED) {
+            uint8 o = _outcomeOf(answer);
+            a.overturned = o != a.outcome;
+            emit ISeerNet.OverrideFlagged(
+                market, a.outcome, o, uint64(block.timestamp) + uint64(vetoPeriod)
+            );
+        }
     }
 
     // ─── Reads (net-3) ─────────────────────────────────────────────

@@ -2,6 +2,7 @@
 pragma solidity ^0.8.33;
 
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {NodeAFork} from "test/seer/NodeAFork.sol";
 import {IMarketFactory} from "test/node/IMarketFactory.sol";
 import {IMDAttestation} from "src/adjudicators/IMDAttestation.sol";
@@ -10,6 +11,13 @@ import {SeerAgentRegistry} from "src/net/SeerAgentRegistry.sol";
 import {ISeerNet} from "src/net/ISeerNet.sol";
 import {SeerNetAdjudicator} from "src/net/SeerNetAdjudicator.sol";
 import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
+import {SeerNetLens} from "src/net/SeerNetLens.sol";
+import {SeerNetReputation} from "src/net/SeerNetReputation.sol";
+import {IReputationRegistry} from "src/net/IReputationRegistry.sol";
+
+interface IIdentityRegister {
+    function register(string calldata tokenURI) external returns (uint256 agentId);
+}
 
 /// @notice The network path on node A's real core (a 46630 fork): the real
 ///         MarketFactory admits SeerNetAdjudicator by its profileHash, a market opens
@@ -30,14 +38,16 @@ contract SeerNetForkTest is NodeAFork {
     SeerAgentRegistry internal reg;
     SeerNetAdjudicator internal adj;
     SeerNetVotes internal votes;
+    SeerNetLens internal lens;
     uint64 internal DEADLINE;
     address[3] internal agents;
 
     function setUp() public override {
         super.setUp();
         reg = new SeerAgentRegistry(IERC20(address(stable)), address(0), 100e6, 20e6, 1 days, 2 days, 3, 30 days, 7 days);
-        adj = new SeerNetAdjudicator(address(mf), 3600, GUARD, FEES, vm.addr(PK), 86400, reg);
+        adj = new SeerNetAdjudicator(address(mf), 3600, GUARD, FEES, vm.addr(PK), 86400, 24 hours, reg);
         votes = adj.votes();
+        lens = new SeerNetLens(votes);
         address[] memory s = new address[](1);
         s[0] = address(votes);
         reg.bindSlashers(s);
@@ -109,7 +119,7 @@ contract SeerNetForkTest is NodeAFork {
         adj.settle(market);
         assertTrue(ITruthMarket(market).isSettled());
         assertEq(ITruthMarket(market).winningOutcome(), 1);
-        assertEq(votes.resultFor(market), bytes32(uint256(1)));
+        assertEq(lens.resultFor(market), bytes32(uint256(1)));
         for (uint256 i; i < 3; ++i) votes.claim(market, agents[i]);
         assertEq(stable.balanceOf(agents[0]), 10e6);
         assertEq(reg.freeStake(agents[0]), 100e6);
@@ -128,6 +138,70 @@ contract SeerNetForkTest is NodeAFork {
         vm.warp(adj.getMarketState(market).vetoEndsAt);
         adj.settle(market);
         assertEq(ITruthMarket(market).winningOutcome(), 0);
+    }
+
+    /// A challenge and a re-vote reverse the network answer on the real core: the
+    /// adjudicator vetoes and resolves the market again (YES -> NO).
+    function test_fork_challengeRevoteReverses() public {
+        address market = _create();
+        _vote(market, 1); // network says YES
+        address chal = address(0xC4A1);
+        stable.mint(chal, 10e6);
+        vm.startPrank(chal);
+        stable.approve(address(votes), type(uint256).max);
+        votes.challenge(market, EV, "");
+        vm.stopPrank();
+        uint256 t = block.timestamp;
+        for (uint256 i; i < 3; ++i) {
+            bytes32 h = votes.commitHashOf(agents[i], market, 2, EV, bytes32(i + 11));
+            vm.prank(agents[i]);
+            votes.commitVote(market, h);
+        }
+        vm.warp(t + 12 hours);
+        for (uint256 i; i < 3; ++i) {
+            vm.prank(agents[i]);
+            votes.revealVote(market, 2, EV, bytes32(i + 11), "");
+        }
+        vm.warp(t + 18 hours);
+        votes.finalize(market);
+        assertTrue(ITruthMarket(market).isAttested());
+        vm.warp(adj.getMarketState(market).vetoEndsAt);
+        adj.settle(market);
+        assertEq(ITruthMarket(market).winningOutcome(), 0);
+        for (uint256 i; i < 3; ++i) votes.claim(market, agents[i]);
+        assertEq(stable.balanceOf(agents[0]), 10e6); // they switched: winners
+        votes.claimReward(market, bytes32(0));
+        assertEq(stable.balanceOf(chal), 10e6); // right: bond back
+    }
+
+    /// publishReputation writes to the real ERC-8004 ReputationRegistry (v2.0.0)
+    /// on the fork, with agent ids from the real IdentityRegistry.
+    function test_fork_reputationRealRegistry() public {
+        IReputationRegistry rr = IReputationRegistry(0x8004B663056A597Dffe9eCcC1965A193B7388713);
+        SeerNetReputation rep = new SeerNetReputation(votes, rr);
+        for (uint256 i; i < 3; ++i) {
+            vm.startPrank(agents[i]);
+            uint256 id = IIdentityRegister(0x8004A818BFB912233c491871b3d84c89A494BD9e).register("ipfs://seer-test");
+            reg.setAgentId(id);
+            vm.stopPrank();
+        }
+        address market = _create();
+        _vote(market, 1);
+        vm.warp(adj.getMarketState(market).vetoEndsAt);
+        adj.settle(market);
+        vm.recordLogs();
+        assertEq(rep.publishReputation(market, 0, 3), 3);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 published;
+        uint256 skipped;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter != address(rep)) continue;
+            if (logs[i].topics[0] == ISeerNet.ReputationPublished.selector) ++published;
+            if (logs[i].topics[0] == ISeerNet.ReputationSkipped.selector) ++skipped;
+        }
+        assertEq(published, 3);
+        assertEq(skipped, 0);
+        assertTrue(rep.published(market, 2));
     }
 
     function _proof(address m, bytes32 id, uint256 answer, uint64 issuedAt) internal view returns (bytes memory) {
