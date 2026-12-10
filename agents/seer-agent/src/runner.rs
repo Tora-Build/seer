@@ -77,27 +77,26 @@ pub fn secret_name(name: &str) -> bool {
 
 /// Default arguments. The prompt goes in on stdin. Tools: web search and fetch
 /// only (no shell, no files). Change them in config.toml `runner.args`.
-pub fn default_args(kind: &str) -> Vec<String> {
+///
+/// codex has no default. `codex exec` runs shell commands with no approval, and
+/// its read-only sandbox still reads every file of the user: the agent home, the
+/// keystore and a password file. A stranger's question can steer it. Run codex
+/// only as another OS user or in a sandbox with no access to the agent home, and
+/// set `runner.args` yourself.
+pub fn default_args(kind: &str) -> Option<Vec<String>> {
     match kind {
-        "claude" => [
-            "-p",
-            "--output-format",
-            "text",
-            "--tools",
-            "WebSearch,WebFetch",
-        ]
-        .map(String::from)
-        .to_vec(),
-        "codex" => [
-            "exec",
-            "--sandbox",
-            "read-only",
-            "--skip-git-repo-check",
-            "-",
-        ]
-        .map(String::from)
-        .to_vec(),
-        _ => vec![],
+        "claude" => Some(
+            [
+                "-p",
+                "--output-format",
+                "text",
+                "--tools",
+                "WebSearch,WebFetch",
+            ]
+            .map(String::from)
+            .to_vec(),
+        ),
+        _ => None,
     }
 }
 
@@ -117,9 +116,18 @@ impl Runner {
                         );
                     }
                 }
+                let args = match (&c.args, default_args(&c.kind)) {
+                    (Some(a), _) => a.clone(),
+                    (None, Some(d)) => d,
+                    (None, None) => bail!(
+                        "runner.kind = \"codex\" has no default runner.args: codex exec can run shell \
+                         commands that read the agent home. Run it as another OS user or in a \
+                         sandbox with no access to the agent home, then set runner.args"
+                    ),
+                };
                 Runner::Cli {
                     program: c.program.clone().unwrap_or_else(|| c.kind.clone()),
-                    args: c.args.clone().unwrap_or_else(|| default_args(&c.kind)),
+                    args,
                     pass_env: c.pass_env.clone(),
                     timeout,
                     model: if c.model.is_empty() {
@@ -304,6 +312,24 @@ mod tests {
         let mut c = crate::config::Config::starter().runner;
         c.pass_env = vec!["ANTHROPIC_API_KEY".into()];
         assert!(Runner::from_config(&c).is_err());
+    }
+
+    #[test]
+    fn codex_needs_explicit_args() {
+        let mut c = crate::config::Config::starter().runner;
+        c.kind = "codex".into();
+        c.args = None;
+        let e = Runner::from_config(&c).unwrap_err();
+        assert!(format!("{e}").contains("no default runner.args"));
+        c.args = Some(vec!["exec".into(), "-".into()]);
+        assert!(Runner::from_config(&c).is_ok());
+        // claude keeps its safe default: web tools only.
+        assert!(
+            default_args("claude")
+                .unwrap()
+                .join(" ")
+                .contains("WebSearch,WebFetch")
+        );
     }
 
     #[cfg(unix)]

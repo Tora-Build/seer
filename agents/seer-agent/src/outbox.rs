@@ -2,9 +2,16 @@
 //! written here, synced to disk, BEFORE commitVote is sent. A lost salt means a
 //! missed reveal and a slashed lock, so the outbox is the source of truth for
 //! reveals. One file per (market, round); a file is never replaced by a new vote.
+//!
+//! The agent opens the outbox with a mask key made from the operator key. Then
+//! the salt on disk is `salt XOR keccak256(key, market, round)`. A process that
+//! can read the files (for example a model CLI with a shell) cannot use them to
+//! report a leak, unless it also has the operator key. Do not change the operator
+//! key while a vote waits for its reveal.
 
 use crate::util::write_atomic;
-use alloy::primitives::{Address, B256};
+use alloy::primitives::{Address, B256, keccak256};
+use alloy::sol_types::SolValue;
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
@@ -44,6 +51,10 @@ pub struct Entry {
     #[serde(default)]
     pub note: Option<String>,
     pub created_at: u64,
+    /// On disk: the salt is masked (see the module notes). In memory it is
+    /// always false, and `salt` is the real salt.
+    #[serde(default)]
+    pub masked: bool,
 }
 
 /// What the chain says about our vote on this market (voteOf).
@@ -119,14 +130,66 @@ pub fn next(e: &Entry, cv: &ChainVote, in_commit: bool, in_reveal: bool) -> Next
 
 pub struct Outbox {
     dir: PathBuf,
+    mask: Option<B256>,
+}
+
+/// The mask key for an operator private key.
+pub fn mask_key(operator_key: B256) -> B256 {
+    keccak256(
+        [
+            b"seer-agent outbox mask v1".as_slice(),
+            operator_key.as_slice(),
+        ]
+        .concat(),
+    )
+}
+
+fn pad(key: B256, market: Address, round: u8) -> B256 {
+    keccak256((key, market, round as u64).abi_encode())
 }
 
 impl Outbox {
+    /// An outbox with salts in clear on disk (tests and tools).
     pub fn open(dir: &Path) -> Result<Self> {
         std::fs::create_dir_all(dir)?;
         Ok(Self {
             dir: dir.to_path_buf(),
+            mask: None,
         })
+    }
+
+    /// An outbox that masks salts on disk with `key` (see mask_key).
+    pub fn open_masked(dir: &Path, key: B256) -> Result<Self> {
+        let mut o = Self::open(dir)?;
+        o.mask = Some(key);
+        Ok(o)
+    }
+
+    fn encode(&self, e: &Entry) -> Result<Vec<u8>> {
+        let mut d = e.clone();
+        if let Some(k) = self.mask {
+            d.salt = e.salt ^ pad(k, e.market, e.round);
+            d.masked = true;
+        } else {
+            d.masked = false;
+        }
+        Ok(serde_json::to_vec_pretty(&d)?)
+    }
+
+    fn decode(&self, b: &[u8], p: &Path) -> Result<Entry> {
+        let mut e: Entry =
+            serde_json::from_slice(b).with_context(|| format!("parse {}", p.display()))?;
+        if e.masked {
+            let k = self.mask.with_context(|| {
+                format!(
+                    "{} has a masked salt; open the outbox with the operator key",
+                    p.display()
+                )
+            })?;
+            e.salt ^= pad(k, e.market, e.round);
+            e.masked = false;
+        }
+        Ok(e)
     }
 
     fn path(&self, market: Address, round: u8) -> PathBuf {
@@ -139,9 +202,7 @@ impl Outbox {
             return Ok(None);
         }
         let b = std::fs::read(&p)?;
-        Ok(Some(
-            serde_json::from_slice(&b).with_context(|| format!("parse {}", p.display()))?,
-        ))
+        Ok(Some(self.decode(&b, &p)?))
     }
 
     /// Writes a new entry. Fails if one exists for this (market, round), so the
@@ -156,7 +217,7 @@ impl Outbox {
                 e.round
             );
         }
-        write_atomic(&p, &serde_json::to_vec_pretty(e)?, true)
+        write_atomic(&p, &self.encode(e)?, true)
     }
 
     /// Saves a changed entry. The vote fields must not change.
@@ -171,11 +232,7 @@ impl Outbox {
                 && old.evidence_hash == e.evidence_hash,
             "outbox vote fields may not change"
         );
-        write_atomic(
-            &self.path(e.market, e.round),
-            &serde_json::to_vec_pretty(e)?,
-            true,
-        )
+        write_atomic(&self.path(e.market, e.round), &self.encode(e)?, true)
     }
 
     /// All entries.
@@ -191,10 +248,21 @@ impl Outbox {
                 continue;
             }
             let b = std::fs::read(&p)?;
-            v.push(serde_json::from_slice(&b).with_context(|| format!("parse {}", p.display()))?);
+            v.push(self.decode(&b, &p)?);
         }
         v.sort_by_key(|e: &Entry| (e.market, e.round));
         Ok(v)
+    }
+
+    /// Salts and evidence hashes of votes that are not revealed yet, as lower-case
+    /// hex with no 0x. A URL that holds one of them must never be fetched.
+    pub fn secrets(&self) -> Result<Vec<String>> {
+        Ok(self
+            .all()?
+            .into_iter()
+            .filter(|e| matches!(e.stage, Stage::Prepared | Stage::Committed))
+            .flat_map(|e| [hex::encode(e.salt), hex::encode(e.evidence_hash)])
+            .collect())
     }
 
     /// Entries of one market.

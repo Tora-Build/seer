@@ -31,6 +31,10 @@ pub struct State {
     pub cursor: u64,
     pub markets: BTreeMap<Address, MarketMeta>,
     pub usage: Usage,
+    /// Feed addresses with no NetOpened log yet: the next block to scan for each.
+    /// So a miss is never scanned from from_block again.
+    #[serde(default)]
+    pub feed_seen: BTreeMap<Address, u64>,
 }
 
 pub struct Store {

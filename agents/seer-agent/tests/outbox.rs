@@ -3,7 +3,7 @@
 //! chain without making a new salt.
 
 use alloy::primitives::{Address, B256};
-use seer_agent::outbox::{ChainVote, Entry, Next, Outbox, Stage, next};
+use seer_agent::outbox::{ChainVote, Entry, Next, Outbox, Stage, mask_key, next};
 
 fn entry(round: u8) -> Entry {
     Entry {
@@ -20,6 +20,7 @@ fn entry(round: u8) -> Entry {
         reveal_tx: None,
         note: None,
         created_at: 1,
+        masked: false,
     }
 }
 
@@ -128,4 +129,36 @@ fn restart_decisions() {
     let mut r = entry(0);
     r.stage = Stage::Revealed;
     assert_eq!(next(&r, &ours(0, true), false, false), Next::Done);
+}
+
+/// With a mask key, the file on disk never holds the clear salt. The same key
+/// reads it back; no key (or another key) cannot reveal with it.
+#[test]
+fn salt_is_masked_on_disk() {
+    let d = tempfile::tempdir().unwrap();
+    let key = mask_key(B256::repeat_byte(0x11));
+    let ob = Outbox::open_masked(d.path(), key).unwrap();
+    let mut e = entry(0);
+    ob.prepare(&e).unwrap();
+    e.stage = Stage::Committed;
+    ob.update(&e).unwrap();
+    let raw = std::fs::read_to_string(d.path().join(format!("{:#x}-r0.json", e.market))).unwrap();
+    assert!(
+        !raw.contains(&alloy::hex::encode(e.salt)),
+        "clear salt on disk"
+    );
+    assert!(raw.contains("\"masked\": true"));
+    assert_eq!(ob.get(e.market, 0).unwrap().unwrap(), e);
+    // The secrets list (for the URL check) has the clear salt.
+    assert!(ob.secrets().unwrap().contains(&alloy::hex::encode(e.salt)));
+    // Without the key the entry does not load.
+    assert!(Outbox::open(d.path()).unwrap().get(e.market, 0).is_err());
+    // Another key gives another salt, never the real one.
+    let other = Outbox::open_masked(d.path(), mask_key(B256::repeat_byte(0x22))).unwrap();
+    assert_ne!(other.get(e.market, 0).unwrap().unwrap().salt, e.salt);
+    // Old entries with a clear salt still load.
+    let d2 = tempfile::tempdir().unwrap();
+    Outbox::open(d2.path()).unwrap().prepare(&entry(0)).unwrap();
+    let ob2 = Outbox::open_masked(d2.path(), key).unwrap();
+    assert_eq!(ob2.get(e.market, 0).unwrap().unwrap().salt, entry(0).salt);
 }

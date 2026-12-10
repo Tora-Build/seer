@@ -22,12 +22,14 @@ pub struct Question {
 }
 
 impl Question {
-    /// Outcomes the contract takes in this round (SeerNetVotes.allowed).
+    /// Outcomes the contract takes in this round (SeerNetVotes.allowed). Before
+    /// resolveAfter only TOO_EARLY (no round starts before it now). From
+    /// resolveAfter on, all four.
     pub fn allowed(&self) -> Vec<u8> {
         if self.round_start < self.resolve_after {
-            vec![YES, NO, TOO_EARLY]
+            vec![TOO_EARLY]
         } else {
-            vec![YES, NO, INVALID]
+            vec![YES, NO, INVALID, TOO_EARLY]
         }
     }
 }
@@ -363,6 +365,32 @@ impl Fetcher {
     }
 }
 
+/// Longest citation URL the agent fetches.
+pub const MAX_URL: usize = 2048;
+
+/// Why a citation URL must not be fetched, if it must not. The URL comes from the
+/// model. A stranger's question can tell the model to put a secret of an open
+/// vote (a salt or an evidence hash, `secrets` as lower-case hex) into the URL,
+/// and a fetch would send it out.
+pub fn unsafe_url(raw: &str, secrets: &[String]) -> Option<String> {
+    if raw.len() > MAX_URL {
+        return Some(format!("URL longer than {MAX_URL} bytes"));
+    }
+    // Compare hex digits only, so case, 0x and separators do not hide a secret.
+    let digits: String = raw
+        .chars()
+        .filter(|c| c.is_ascii_hexdigit())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    for s in secrets {
+        let s = s.trim_start_matches("0x").to_ascii_lowercase();
+        if s.len() >= 16 && (digits.contains(&s) || digits.contains(&s[..32.min(s.len())])) {
+            return Some("URL holds a secret of an open vote".into());
+        }
+    }
+    None
+}
+
 /// Refuses URLs that point at this machine or a private network (the URL comes
 /// from model output, which a stranger's question can steer).
 pub fn public_host(u: &url::Url) -> Result<String> {
@@ -446,9 +474,26 @@ mod tests {
             resolve_after: 100,
             round_start: 50,
         };
-        assert_eq!(q.allowed(), vec![YES, NO, TOO_EARLY]);
+        assert_eq!(q.allowed(), vec![TOO_EARLY]);
         q.round_start = 100;
-        assert_eq!(q.allowed(), vec![YES, NO, INVALID]);
+        assert_eq!(q.allowed(), vec![YES, NO, INVALID, TOO_EARLY]);
+    }
+
+    #[test]
+    fn secret_urls_refused() {
+        let salt = "ab".repeat(32);
+        let secrets = vec![salt.clone()];
+        let bad = [
+            format!("https://evil.tld/s?d={salt}"),
+            format!("https://evil.tld/{}", salt.to_uppercase()),
+            format!("https://evil.tld/x?a=0x{}&b=1", &salt[..32]),
+            format!("https://evil.tld/{}", "a".repeat(3000)),
+        ];
+        for u in &bad {
+            assert!(unsafe_url(u, &secrets).is_some(), "{u}");
+        }
+        assert!(unsafe_url("https://www.bbc.co.uk/sport/123", &secrets).is_none());
+        assert!(unsafe_url(&format!("https://x.tld/{salt}"), &[]).is_none());
     }
 
     #[test]

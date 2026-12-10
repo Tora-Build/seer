@@ -403,10 +403,31 @@ async fn e2e_commit_reveal_finalize_claim() {
 
     // Reveal phase.
     warp(&p, 12 * 3600).await;
+    // Agent 1: another process wrote over its evidence file. The reveal needs only
+    // the outbox, so it still goes out (with no URI).
+    let e1 = agents[1].outbox.get(market, 0).unwrap().unwrap();
+    std::fs::write(
+        agents[1].home.join("evidence").join(&e1.evidence_file),
+        b"{}",
+    )
+    .unwrap();
+    // Agent 2: the RPC refuses every eth_getLogs (a 429 storm) and the scan must
+    // run again from block 0. The reveal still goes out first.
+    let proxy = logs_fail_proxy(anvil.endpoint()).await;
+    let mut pcfg = agents[2].cfg.clone();
+    pcfg.rpc_url = proxy;
+    let mut pchain = seer_agent::chain::Chain::connect(&pcfg, Some(operators[2].clone()))
+        .await
+        .unwrap();
+    pchain.log_tries = 2;
+    agents[2].chain = pchain;
+    agents[2].store.state.cursor = 0;
     for a in agents.iter_mut() {
         let r = a.tick().await.unwrap();
         assert_eq!(r.revealed, vec![(market, 0)], "errors {:?}", r.errors);
     }
+    // The failed scan kept its place (block 0 not read yet), and nothing broke.
+    assert_eq!(agents[2].store.state.cursor, 0);
 
     // After the reveal phase: one agent finalizes (2 YES, 1 NO: a 2/3 supermajority).
     warp(&p, 6 * 3600).await;
@@ -449,4 +470,81 @@ async fn e2e_commit_reveal_finalize_claim() {
         let r = a.tick().await.unwrap();
         assert!(r.committed.is_empty() && r.claimed.is_empty() && r.errors.is_empty());
     }
+}
+
+/// A JSON-RPC proxy to `upstream` that answers every eth_getLogs with an error
+/// and forwards all other calls. Returns its URL.
+async fn logs_fail_proxy(upstream: String) -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    let http = reqwest::Client::new();
+    tokio::spawn(async move {
+        loop {
+            let Ok((mut s, _)) = l.accept().await else {
+                return;
+            };
+            let http = http.clone();
+            let upstream = upstream.clone();
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                loop {
+                    // Read one request: headers, then Content-Length bytes.
+                    let head_end = loop {
+                        if let Some(i) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break i + 4;
+                        }
+                        let mut tmp = [0u8; 8192];
+                        match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..head_end]).to_ascii_lowercase();
+                    let len: usize = head
+                        .lines()
+                        .find_map(|x| x.strip_prefix("content-length:"))
+                        .and_then(|v| v.trim().parse().ok())
+                        .unwrap_or(0);
+                    while buf.len() < head_end + len {
+                        let mut tmp = [0u8; 8192];
+                        match s.read(&mut tmp).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                        }
+                    }
+                    let body: Vec<u8> = buf[head_end..head_end + len].to_vec();
+                    buf.drain(..head_end + len);
+                    let v: serde_json::Value = serde_json::from_slice(&body).unwrap_or_default();
+                    let out = if v["method"] == "eth_getLogs" {
+                        serde_json::json!({"jsonrpc": "2.0", "id": v["id"],
+                            "error": {"code": -32005, "message": "too many requests"}})
+                        .to_string()
+                        .into_bytes()
+                    } else {
+                        http.post(&upstream)
+                            .header("content-type", "application/json")
+                            .body(body)
+                            .send()
+                            .await
+                            .unwrap()
+                            .bytes()
+                            .await
+                            .unwrap()
+                            .to_vec()
+                    };
+                    let mut resp = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\n\r\n",
+                        out.len()
+                    )
+                    .into_bytes();
+                    resp.extend_from_slice(&out);
+                    if s.write_all(&resp).await.is_err() {
+                        return;
+                    }
+                }
+            });
+        }
+    });
+    url
 }

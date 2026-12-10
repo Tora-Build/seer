@@ -94,20 +94,33 @@ async fn too_early_before_resolve_after() {
 }
 
 #[tokio::test]
-async fn too_early_not_allowed_after_resolve_after() {
-    // After resolveAfter, TOO_EARLY is not a legal reveal.
+async fn too_early_allowed_after_resolve_after() {
+    // From resolveAfter on, TOO_EARLY is legal: the result may not be public yet.
+    match decide(
+        &mock(false, "TOO_EARLY", "TOO_EARLY", true, true),
+        &q(200, 100),
+        &s(),
+    )
+    .await
+    {
+        Decision::Vote(a) => assert_eq!(a.outcome, TOO_EARLY),
+        Decision::Skip(w) => panic!("skip: {w}"),
+    }
+}
+
+#[tokio::test]
+async fn yes_no_refused_before_resolve_after() {
+    // Before resolveAfter only TOO_EARLY is legal (SeerNetVotes.allowed).
+    for (solve, inverse) in [("YES", "NO"), ("NO", "YES")] {
+        assert!(matches!(
+            decide(&mock(true, solve, inverse, true, false), &q(100, 200), &s()).await,
+            Decision::Skip(_)
+        ));
+    }
+    // The same answer from resolveAfter on is a vote.
     assert!(matches!(
-        decide(
-            &mock(true, "TOO_EARLY", "TOO_EARLY", true, true),
-            &q(200, 100),
-            &s()
-        )
-        .await,
-        Decision::Skip(_)
-    ));
-    assert!(matches!(
-        decide(&mock(false, "YES", "NO", true, false), &q(200, 100), &s()).await,
-        Decision::Skip(_)
+        decide(&mock(true, "YES", "NO", true, false), &q(200, 100), &s()).await,
+        Decision::Vote(_)
     ));
 }
 
@@ -137,10 +150,10 @@ async fn invalid_only_after_resolve_after() {
 #[tokio::test]
 async fn overseer_too_early_flag_blocks_result() {
     assert!(matches!(
-        decide(&mock(true, "NO", "YES", true, true), &q(100, 200), &s()).await,
+        decide(&mock(true, "NO", "YES", true, true), &q(200, 100), &s()).await,
         Decision::Skip(_)
     ));
-    let _ = NO;
+    let _ = (NO, YES);
 }
 
 #[tokio::test]

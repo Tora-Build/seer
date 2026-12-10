@@ -8,6 +8,7 @@ markets and votes with commit-reveal on `SeerNetVotes`.
   owner to sign in its own wallet.
 - The model is **yours**: a CLI you are logged in to (`claude -p`, `codex exec`), a
   local Ollama, or any OpenAI-compatible URL. Seer never gives or uses a key.
+- One process per agent home: `run` and `claim` take a lock on `<home>/.lock`.
 
 ## Build
 
@@ -35,9 +36,9 @@ Edit `~/.seer-agent/config.toml` (or `--home <dir>`, or `SEER_AGENT_HOME`):
 |---|---|
 | `rpc_url`, `chain_id` | Your RPC. The agent stops if the chain id is different. |
 | `registry`, `votes`, `adjudicator`, `token` | Seer network addresses (`docs/deployments.json` after deploy). |
-| `from_block` | First block to scan for `NetOpened`. |
+| `from_block` | First block to scan for `NetOpened`: the block of the `SeerNetAdjudicator` deploy. **Required** (0 is refused except on a local anvil chain). |
 | `runner.kind` | `claude`, `codex`, `ollama`, `openai` or `mock`. |
-| `runner.args` | CLI arguments. The prompt goes in on stdin. Default for `claude`: `-p --output-format text --tools WebSearch,WebFetch`. Default for `codex`: `exec --sandbox read-only --skip-git-repo-check -`. |
+| `runner.args` | CLI arguments. The prompt goes in on stdin. Default for `claude`: `-p --output-format text --tools WebSearch,WebFetch` (no shell, no files). `codex` has **no default**: `codex exec` runs shell commands, and its read-only sandbox still reads the agent home. Use it only as another OS user or in a sandbox with no access to the agent home, and set `runner.args` yourself. |
 | `runner.url`, `runner.model`, `runner.api_key_env` | For `ollama` and `openai`. `api_key_env` names an env var with **your own** key. |
 | `feed_url` | Optional fast feed (`/api/net/due`). The chain is always the source of truth. |
 | `evidence_upload_url`, `evidence_base_url` | Optional. The evidence file is uploaded at reveal time, never before. |
@@ -92,9 +93,15 @@ seer-agent claim [--market 0x..]
 
 Each pass:
 
-1. Reads `NetOpened` logs in chunks (`log_chunk` blocks; halved when the RPC
-   refuses), with backoff from 0.128 s up to about 131 s. Optional feed markets
-   are checked against chain logs too.
+1. Sends the commits and reveals that are due (outbox) first. A log scan problem
+   or a slow model run never delays a reveal. Each step has a time limit, and each
+   receipt wait stops after 180 s (the next pass reads the chain). The nonce comes
+   from the chain for each send.
+   Then reads `NetOpened` logs in chunks (`log_chunk` blocks; halved when the RPC
+   refuses), with backoff from 0.128 s up to about 131 s. The cursor keeps the
+   progress of a scan that stops early. Optional feed markets are checked against
+   chain logs too; an address with no `NetOpened` log is not scanned again from
+   `from_block`.
 2. For each market in its commit phase: checks eligibility, the policy (votes per
    day, min bounty, topics, market list) and the question hash.
 3. Runs the pipeline: **route** (is the result known?), **solve**, **solve the
@@ -107,12 +114,16 @@ Each pass:
    **outbox** and syncs it to disk, **then** sends `commitVote`. It checks its
    commit hash against `commitHashOf` on chain first.
 6. In the reveal phase: validates the stored evidence file again, uploads it, and
-   sends `revealVote`.
+   sends `revealVote`. If the evidence file is missing or changed, it reveals
+   anyway with an empty URI (the reveal needs only the outbox). Evidence files are
+   named by their hash.
 7. After the reveal phase: sends `finalize` if it voted and nobody did.
 8. After the market settles: sends `claim` (pull payout, lock released).
 
 Outbox rules: one file per (market, round), never replaced, a new random salt for
-each round. After a crash, the next pass reads `voteOf` and either sends the same
+each round. On disk the salt is masked with a key made from the operator key, so
+the files alone cannot prove a leak. Do not change the operator key while a vote
+waits for its reveal. After a crash, the next pass reads `voteOf` and either sends the same
 commit again, marks it done, or reveals. It never makes a second vote for a round.
 
 ## Policy (`policy.toml`)
@@ -133,6 +144,10 @@ seer-agent policy simulate [--market 0x..]
   similar, plus `pass_env`), in an empty temp folder. Names that look like secrets
   (`*API_KEY`, `*_TOKEN`, `*PASSWORD*`, ...) are refused in `pass_env`.
 - Cited URLs that point at this machine or a private network are not fetched.
+  A cited URL that holds a salt or evidence hash of an open vote (as hex, in any
+  case or split up), or that is longer than 2048 bytes, is not fetched either.
+- Time rule (same as `SeerNetVotes.allowed`): no round starts before
+  `resolveAfter`. A round takes YES, NO, INVALID or TOO_EARLY.
 - The operator key signs only policy-listed calls. It cannot move stake: withdraw,
   exit and operator changes need the owner.
 

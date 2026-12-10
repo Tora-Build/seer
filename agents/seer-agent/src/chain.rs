@@ -30,6 +30,13 @@ pub const F_COMMITTED: u8 = 2;
 pub const F_REVEALED: u8 = 4;
 pub const F_SLASHED: u8 = 8;
 
+/// Longest wait for a receipt. After it, the send gives an error, and the next tick
+/// reads the chain (voteOf) to see if the transaction landed.
+pub const RECEIPT_TIMEOUT: Duration = Duration::from_secs(180);
+
+/// Failed eth_getLogs calls in a row before a scan stops for this tick.
+pub const LOG_TRIES: u32 = 13;
+
 /// Backoff from 0.128 s, doubling, up to about 131 s (uAgents defaults).
 pub const BACKOFF_START_MS: u64 = 128;
 pub const BACKOFF_MAX_MS: u64 = 131_072;
@@ -140,20 +147,39 @@ pub struct Opened {
     pub block: u64,
 }
 
+/// Result of a NetOpened scan that may stop early.
+#[derive(Debug)]
+pub struct Scan {
+    pub found: Vec<Opened>,
+    /// First block not read. `to + 1` when the scan is complete.
+    pub next: u64,
+    pub error: Option<anyhow::Error>,
+}
+
 pub struct Chain {
     pub provider: DynProvider,
     pub cfg: Config,
     /// The hot key address, if a key is loaded.
     pub operator: Option<Address>,
+    /// Longest wait for one receipt (RECEIPT_TIMEOUT; tests set less).
+    pub receipt_timeout: Duration,
+    /// Failed eth_getLogs calls in a row before a scan stops (LOG_TRIES).
+    pub log_tries: u32,
 }
 
 impl Chain {
     pub async fn connect(cfg: &Config, signer: Option<PrivateKeySigner>) -> Result<Self> {
         let url: url::Url = cfg.rpc_url.parse().context("rpc_url")?;
         let operator = signer.as_ref().map(|s| s.address());
+        // The simple nonce filler reads the pending nonce from the chain for each
+        // send. alloy's default (cached) nonce would stay one ahead after a failed
+        // send, and every later commit and reveal would then fail or wait. The
+        // other fillers are the recommended ones (gas, chain id).
         let provider = match signer {
-            Some(s) => ProviderBuilder::new()
-                .with_cached_nonce_management()
+            Some(s) => ProviderBuilder::default()
+                .with_gas_estimation()
+                .with_simple_nonce_management()
+                .with_chain_id(cfg.chain_id)
                 .wallet(EthereumWallet::from(s))
                 .connect_http(url)
                 .erased(),
@@ -163,6 +189,8 @@ impl Chain {
             provider,
             cfg: cfg.clone(),
             operator,
+            receipt_timeout: RECEIPT_TIMEOUT,
+            log_tries: LOG_TRIES,
         })
     }
 
@@ -275,6 +303,16 @@ impl Chain {
         to: u64,
         market: Option<Address>,
     ) -> Result<Vec<Opened>> {
+        let s = self.scan_opened_partial(from, to, market).await;
+        match s.error {
+            Some(e) => Err(e),
+            None => Ok(s.found),
+        }
+    }
+
+    /// As scan_opened, but keeps the progress when the RPC keeps failing: the logs
+    /// found so far and the first block that was not read (`next`).
+    pub async fn scan_opened_partial(&self, from: u64, to: u64, market: Option<Address>) -> Scan {
         let mut out = Vec::new();
         let mut chunk = self.cfg.log_chunk.max(1);
         let mut start = from;
@@ -294,7 +332,11 @@ impl Chain {
                 Ok(logs) => {
                     for l in logs {
                         let block = l.block_number.unwrap_or(start);
-                        let d = l.log_decode::<SeerNetVotes::NetOpened>()?;
+                        // A log that does not decode is not a real NetOpened: skip it.
+                        let Ok(d) = l.log_decode::<SeerNetVotes::NetOpened>() else {
+                            tracing::warn!(block, "NetOpened log does not decode; skipped");
+                            continue;
+                        };
                         let e = d.inner.data;
                         out.push(Opened {
                             market: e.market,
@@ -312,8 +354,12 @@ impl Chain {
                 }
                 Err(e) => {
                     fails += 1;
-                    if fails > 12 {
-                        bail!("eth_getLogs keeps failing: {e}");
+                    if fails >= self.log_tries.max(1) {
+                        return Scan {
+                            found: out,
+                            next: start,
+                            error: Some(anyhow::anyhow!("eth_getLogs keeps failing: {e}")),
+                        };
                     }
                     if chunk > 100 {
                         chunk /= 2;
@@ -326,7 +372,11 @@ impl Chain {
                 }
             }
         }
-        Ok(out)
+        Scan {
+            found: out,
+            next: to.saturating_add(1).max(from),
+            error: None,
+        }
     }
 
     /// Clarification URIs of a market (the text is off chain).
@@ -386,7 +436,18 @@ impl Chain {
         let gas = est + est / 5 + 10_000;
         policy.check_tx(&self.cfg, to, name, gas, *usage)?;
         let pending = self.provider.send_transaction(tx.gas_limit(gas)).await?;
-        let receipt = pending.get_receipt().await?;
+        let hash = *pending.tx_hash();
+        let wait = self.receipt_timeout;
+        // Never wait for ever: a stuck transaction must not stop the loop.
+        let receipt = match tokio::time::timeout(
+            wait,
+            pending.with_timeout(Some(wait)).get_receipt(),
+        )
+        .await
+        {
+            Ok(r) => r.with_context(|| format!("{name}: receipt of {hash}"))?,
+            Err(_) => bail!("{name}: no receipt for {hash} after {wait:?}"),
+        };
         usage.gas = usage.gas.saturating_add(receipt.gas_used);
         if !receipt.status() {
             bail!("{name} reverted in tx {}", receipt.transaction_hash);

@@ -40,6 +40,29 @@ pub fn write_atomic(path: &Path, bytes: &[u8], private: bool) -> Result<()> {
     Ok(())
 }
 
+/// Takes the single-instance lock of an agent home (`<home>/.lock`). It is held
+/// while the returned file is open. A second `run` or `claim` on the same home
+/// fails at once, so two processes never write the same outbox or state.
+pub fn lock_home(home: &Path) -> Result<File> {
+    fs::create_dir_all(home)?;
+    let p = home.join(".lock");
+    let f = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&p)
+        .with_context(|| format!("open {}", p.display()))?;
+    match f.try_lock() {
+        Ok(()) => Ok(f),
+        Err(fs::TryLockError::WouldBlock) => anyhow::bail!(
+            "another seer-agent process uses {} (stop it first)",
+            home.display()
+        ),
+        Err(fs::TryLockError::Error(e)) => Err(e).context("lock the agent home"),
+    }
+}
+
 /// Unix time now, in seconds.
 pub fn now() -> u64 {
     std::time::SystemTime::now()
@@ -101,6 +124,16 @@ mod tests {
         assert!(parse_units6("-1").is_err());
         assert_eq!(fmt_units6(2_500_000), "2.5");
         assert_eq!(fmt_units6(20_000_000), "20");
+    }
+
+    #[test]
+    fn home_lock_is_single() {
+        let d = tempfile::tempdir().unwrap();
+        let a = lock_home(d.path()).unwrap();
+        let e = lock_home(d.path()).unwrap_err();
+        assert!(format!("{e:#}").contains("another seer-agent process"));
+        drop(a);
+        lock_home(d.path()).unwrap();
     }
 
     #[test]

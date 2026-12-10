@@ -16,6 +16,10 @@ use alloy::primitives::{Address, B256, keccak256};
 use alloy::signers::local::PrivateKeySigner;
 use anyhow::{Context, Result};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+/// Longest time for the outbox step of one market (reads plus a commit or reveal).
+const STEP_TIMEOUT: Duration = Duration::from_secs(600);
 
 /// What one loop run did (for logs and tests).
 #[derive(Debug, Default, Clone)]
@@ -40,6 +44,8 @@ pub struct Agent {
     pub store: Store,
     pub owner: Address,
     pub operator: Address,
+    /// The single-instance lock of `home` (held while the agent lives).
+    _lock: std::fs::File,
 }
 
 impl Agent {
@@ -51,7 +57,14 @@ impl Agent {
         runner: Runner,
         fetcher: Fetcher,
     ) -> Result<Self> {
+        let lock = crate::util::lock_home(home)?;
+        // A scan from block 0 on a long chain takes very long; it delays reveals.
+        anyhow::ensure!(
+            cfg.from_block != 0 || cfg.chain_id == 31337,
+            "set from_block in config.toml to the deploy block of the votes contract"
+        );
         let operator = signer.address();
+        let mask = crate::outbox::mask_key(signer.to_bytes());
         let chain = Chain::connect(&cfg, Some(signer)).await?;
         chain.check_chain_id().await?;
         let owner = chain
@@ -65,7 +78,8 @@ impl Agent {
             );
         }
         Ok(Self {
-            outbox: Outbox::open(&home.join("outbox"))?,
+            _lock: lock,
+            outbox: Outbox::open_masked(&home.join("outbox"), mask)?,
             store: Store::open(home)?,
             home: home.to_path_buf(),
             cfg,
@@ -105,22 +119,53 @@ impl Agent {
         }
     }
 
-    /// One pass over all known markets.
+    /// One pass over all known markets. Due commits and reveals come first: a log
+    /// scan problem or a slow model run on one market never delays them.
     pub async fn tick(&mut self) -> Result<Report> {
         let mut rep = Report::default();
+
+        // 1. The outbox: commits and reveals that are due.
+        let pending: std::collections::BTreeSet<Address> = self
+            .outbox
+            .all()?
+            .into_iter()
+            .filter(|e| matches!(e.stage, Stage::Prepared | Stage::Committed))
+            .map(|e| e.market)
+            .collect();
+        for m in pending {
+            match tokio::time::timeout(STEP_TIMEOUT, self.outbox_step(m, &mut rep)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(market = %m, "outbox: {e:#}");
+                    rep.errors.push((m, format!("outbox: {e:#}")));
+                }
+                Err(_) => {
+                    tracing::warn!(market = %m, "outbox step took longer than {STEP_TIMEOUT:?}");
+                    rep.errors.push((m, "outbox step timed out".into()));
+                }
+            }
+        }
+
+        // 2. New markets. Progress is saved even when the scan stops early.
         let latest = self.chain.latest_block().await?;
         let from = self.store.state.cursor.max(self.cfg.from_block);
         if from <= latest {
-            for o in self.chain.scan_opened(from, latest, None).await? {
+            let scan = self.chain.scan_opened_partial(from, latest, None).await;
+            for o in scan.found {
                 rep.found.push(o.market);
                 self.add_market(o);
             }
-            self.store.state.cursor = latest + 1;
+            self.store.state.cursor = scan.next;
             self.store.save()?;
+            if let Some(e) = scan.error {
+                tracing::warn!("scan: {e:#}; next try from block {}", scan.next);
+            }
         }
         if let Err(e) = self.read_feed(latest, &mut rep).await {
             tracing::warn!("feed: {e:#}");
         }
+
+        // 3. Each market: a new vote, finalize, claim. Each has a time limit.
         let markets: Vec<Address> = self
             .store
             .state
@@ -129,10 +174,18 @@ impl Agent {
             .filter(|(_, m)| !m.done)
             .map(|(a, _)| *a)
             .collect();
+        let limit = STEP_TIMEOUT + Duration::from_secs(5 * self.cfg.runner.timeout_secs.max(10));
         for m in markets {
-            if let Err(e) = self.market(m, latest, &mut rep).await {
-                tracing::warn!(market = %m, "{e:#}");
-                rep.errors.push((m, format!("{e:#}")));
+            match tokio::time::timeout(limit, self.market(m, latest, &mut rep)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    tracing::warn!(market = %m, "{e:#}");
+                    rep.errors.push((m, format!("{e:#}")));
+                }
+                Err(_) => {
+                    tracing::warn!(market = %m, "market step took longer than {limit:?}");
+                    rep.errors.push((m, "market step timed out".into()));
+                }
             }
             self.store.save()?;
         }
@@ -184,11 +237,28 @@ impl Agent {
             }
         }
         for a in new.into_iter().take(20) {
-            for o in self
-                .chain
-                .scan_opened(self.cfg.from_block, latest, Some(a))
-                .await?
-            {
+            // Scan each address in full once; after a miss, only the new blocks.
+            let from = self
+                .store
+                .state
+                .feed_seen
+                .get(&a)
+                .copied()
+                .unwrap_or(self.cfg.from_block);
+            if from > latest {
+                continue;
+            }
+            let found = self.chain.scan_opened(from, latest, Some(a)).await?;
+            if found.is_empty() {
+                let seen = &mut self.store.state.feed_seen;
+                if seen.len() >= 10_000 && !seen.contains_key(&a) {
+                    seen.pop_first();
+                }
+                seen.insert(a, latest + 1);
+            } else {
+                self.store.state.feed_seen.remove(&a);
+            }
+            for o in found {
                 rep.found.push(o.market);
                 self.add_market(o);
             }
@@ -196,19 +266,23 @@ impl Agent {
         Ok(())
     }
 
-    async fn market(&mut self, m: Address, latest: u64, rep: &mut Report) -> Result<()> {
+    /// Can a commit land now (SeerNetVotes.commitVote's phase check)?
+    fn can_commit(nm: &NetMarket, phase: u8, settled: bool) -> bool {
+        if nm.revote == 1 {
+            !settled
+        } else {
+            nm.state == chain::NS_VOTING && phase == chain::V4_ACTIVE
+        }
+    }
+
+    /// Finishes what the outbox has for one market: commit, reveal, or mark.
+    async fn outbox_step(&mut self, m: Address, rep: &mut Report) -> Result<()> {
         let now = self.chain.chain_time().await?;
         let nm = self.chain.net_market(m).await?;
         let st = self.chain.market_state(m).await?;
         let vote = self.chain.vote_of(m, self.owner).await?;
         let settled = self.chain.is_settled(m).await?;
-        let can_commit = if nm.revote == 1 {
-            !settled
-        } else {
-            nm.state == chain::NS_VOTING && st.phase == chain::V4_ACTIVE
-        };
-
-        // 1. Finish what the outbox has.
+        let can_commit = Self::can_commit(&nm, st.phase, settled);
         for mut e in self.outbox.of_market(m)? {
             if !matches!(e.stage, Stage::Prepared | Stage::Committed) {
                 continue;
@@ -254,6 +328,16 @@ impl Agent {
                 Next::Wait | Next::Done => {}
             }
         }
+        Ok(())
+    }
+
+    async fn market(&mut self, m: Address, latest: u64, rep: &mut Report) -> Result<()> {
+        let now = self.chain.chain_time().await?;
+        let nm = self.chain.net_market(m).await?;
+        let st = self.chain.market_state(m).await?;
+        let vote = self.chain.vote_of(m, self.owner).await?;
+        let settled = self.chain.is_settled(m).await?;
+        let can_commit = Self::can_commit(&nm, st.phase, settled);
 
         // 2. A new vote in this round?
         if can_commit && nm.commit_open(now) && self.outbox.get(m, nm.round)?.is_none() {
@@ -408,9 +492,16 @@ impl Agent {
             Decision::Skip(why) => return Ok(Err(why)),
         };
 
-        // Hash each cited page ourselves. Drop the ones we cannot get.
+        // Hash each cited page ourselves. Drop the ones we cannot get. The URLs come
+        // from the model, which a stranger's question can steer: never send a
+        // secret of an open vote out in a URL.
+        let secrets = self.outbox.secrets()?;
         let mut citations = Vec::new();
         for c in &a.citations {
+            if let Some(why) = pipeline::unsafe_url(&c.url, &secrets) {
+                tracing::warn!(url = %c.url, "citation refused: {why}");
+                continue;
+            }
             match self.fetcher.fetch(&c.url).await {
                 Ok((h, host)) => citations.push(Citation {
                     url: c.url.clone(),
@@ -472,7 +563,9 @@ impl Agent {
             created_at: rfc3339(crate::util::now()),
         };
         let (canon, ev_hash) = ev.seal()?;
-        let file = format!("{m:#x}-r{}.json", nm.round);
+        // Named by its hash: another process can never write over the file that
+        // a commit points to.
+        let file = format!("{m:#x}-r{}-{}.json", nm.round, hex::encode(ev_hash));
         write_atomic(&self.evidence_path(&file), canon.as_bytes(), false)?;
 
         let salt = crate::owner::random_b256();
@@ -513,6 +606,7 @@ impl Agent {
             reveal_tx: None,
             note: None,
             created_at: crate::util::now(),
+            masked: false,
         };
         // The outbox first, on disk, then the chain.
         self.outbox.prepare(&e)?;
@@ -548,17 +642,24 @@ impl Agent {
     }
 
     async fn send_reveal(&mut self, e: &Entry) -> Result<B256> {
-        let bytes = std::fs::read(self.evidence_path(&e.evidence_file))
-            .with_context(|| format!("read evidence {}", e.evidence_file))?;
-        // Validate before upload, and check it is the committed file.
-        let (_, canon) = evidence::load_checked(&bytes, e.evidence_hash)?;
-        let uri = self
-            .upload(&canon, e.evidence_hash)
-            .await
-            .unwrap_or_else(|err| {
-                tracing::warn!("evidence upload failed: {err:#}");
+        // The reveal needs only the outbox fields. A missing or changed evidence
+        // file only means no upload and an empty URI: never a missed reveal.
+        let checked = std::fs::read(self.evidence_path(&e.evidence_file))
+            .with_context(|| format!("read evidence {}", e.evidence_file))
+            .and_then(|b| evidence::load_checked(&b, e.evidence_hash).map(|(_, c)| c));
+        let uri = match checked {
+            Ok(canon) => self
+                .upload(&canon, e.evidence_hash)
+                .await
+                .unwrap_or_else(|err| {
+                    tracing::warn!("evidence upload failed: {err:#}");
+                    String::new()
+                }),
+            Err(err) => {
+                tracing::warn!(market = %e.market, "evidence file: {err:#}; reveal with no URI");
                 String::new()
-            });
+            }
+        };
         let now = self.chain.chain_time().await?;
         let mut u = self.store.state.usage.for_day(day(now));
         let r = self
