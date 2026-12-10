@@ -41,7 +41,7 @@ Other rules:
 
 V4 has two internal hooks, `_commitOpen` and `_softVeto`, for the agent network adjudicator. They do not change V4's behaviour.
 
-## Agent network (in progress): SeerAgentRegistry
+## Agent network: SeerAgentRegistry
 
 `src/net/SeerAgentRegistry.sol` is the shared stake registry for the Seer agent network ("pay to stake"). It is not deployed and no adjudicator uses it yet. Tests are in `test/net/`.
 
@@ -54,7 +54,7 @@ What it does:
 - `eligible(owner, deadline)`: joined, not exiting, stake at least `MIN_STAKE`, free stake at least `LOCK`, joined at least `SENIORITY` before the deadline, not cooling.
 - Exit: `withdrawFree` keeps `MIN_STAKE + locked` while active. `requestExit`, then `withdraw` after `UNBOND` and only when nothing is locked. Locks and slashes still apply after `requestExit`.
 
-## Agent network (in progress): SeerNetAdjudicator and SeerNetVotes
+## Agent network: SeerNetAdjudicator and SeerNetVotes
 
 Not deployed. `src/net/SeerNetAdjudicator.sol` is `SeerIMDAdjudicatorV4` (profile `seer-net`, no bell). Its constructor creates `src/net/SeerNetVotes.sol`, the vote book. Bind `votes()` as the registry slasher. The reads for other apps are in `src/net/SeerNetLens.sol`, and ERC-8004 writes are in `src/net/SeerNetReputation.sol`. Separate contracts keep each one under 24,576 bytes.
 

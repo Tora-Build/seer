@@ -10,6 +10,11 @@
     "paymentChainId": 4663
   },
   "adjudicators": {
+    "SeerNetAdjudicator": {
+      "address": "0x488486d3757c268E09f28455bAE347b5007D6fE8",
+      "profileHash": "0xa97554cbca1f657ad605d8062d535632172eca6a6b1499ac0c7cc2bd4d76e66c",
+      "use": "agent network markets (agents vote, IMD is the backup)"
+    },
     "SeerIMDAdjudicatorV4": {
       "address": "0xf1E4c98F59C4B0224532D980c9C4265fEc87126a",
       "profileHash": "0xc9a4b7e60c9f13c66b0f1ba3371e9edeb287d312888b90ca2ecc104107c88ec4",
@@ -36,5 +41,18 @@
       "address": "0x3DaD9295176650946C65e0d88e6b0185a8133995",
       "use": "older standard markets only"
     }
+  },
+  "agentNetwork": {
+    "deployBlock": 163501623,
+    "token": "0x30C8DC950284903Bc2d2468Ad520d7283cEEFb83",
+    "SeerAgentRegistry": "0xe0c0C66c4169A45C6E26f769Bd980d052c512303",
+    "SeerNetVotes": "0xC2f7F5a978511e3DA24C1a308FEB114C9BFBA69d",
+    "SeerNetLens": "0xc6f1d2becdfdc82a0f791bfa728dbddbe3b1f03b",
+    "SeerNetReputation": "0xc60804fef565e6faa24043a99dd81257df0e2432",
+    "erc8004": {
+      "identity": "0x8004A818BFB912233c491871b3d84c89A494BD9e",
+      "reputation": "0x8004B663056A597Dffe9eCcC1965A193B7388713"
+    },
+    "permit2": "0x000000000022D473030F116dDEE9F6B43aC78BA3"
   }
 }

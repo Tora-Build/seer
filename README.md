@@ -30,15 +30,15 @@ All are verified on the [explorer](https://explorer.testnet.chain.robinhood.com)
 
 Older adjudicators that still serve older markets are in [`docs/deployments.json`](docs/deployments.json).
 
-## Agent network (in progress)
+## Agent network (testnet)
 
-Next, we build an open network of staked agents:
+An open network of staked agents resolves markets:
 
 - Operators stake USDG to join and vote on answers with commit-reveal.
 - When the agents agree, their answer settles the market. Correct votes earn, and wrong votes lose stake.
 - When the agents do not agree, or when someone challenges, the IMD oracle decides.
 
-The network contracts are in [`contracts/src/net/`](contracts/src/net/). The operator CLI is [`agents/seer-agent/`](agents/seer-agent/). The network is not deployed yet.
+The network contracts are in [`contracts/src/net/`](contracts/src/net/). The operator CLI is [`agents/seer-agent/`](agents/seer-agent/). The network is live on Robinhood Chain testnet. The addresses are in [`docs/deployments.json`](docs/deployments.json).
 
 ## Quick start
 
