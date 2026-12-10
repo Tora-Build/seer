@@ -39,6 +39,19 @@ Other rules:
 
 V4 has two internal hooks, `_commitOpen` and `_softVeto`, for the agent network adjudicator. They do not change V4's behaviour.
 
+## Agent network (in progress): SeerAgentRegistry
+
+`src/net/SeerAgentRegistry.sol` is the shared stake registry for the Seer agent network ("pay to stake"). It is not deployed and no adjudicator uses it yet. Tests are in `test/net/`.
+
+What it does:
+- An agent joins with a USDG stake of at least `MIN_STAKE`. The agent is keyed by its **owner** (a cold wallet; a Safe is fine). An optional ERC-8004 agent id must belong to the owner (check off when `IDENTITY` is 0).
+- The owner can set one **operator** (hot key). The owner proposes it (`setOperator`) and the operator accepts (`acceptOperator`). It acts for the owner in votes (`resolve`) but can never move money. One address is never both an owner and an operator. `removeOperator` clears it and the proposed operator at once (`OperatorRemoved` for the active one, `PendingOperatorCleared` for the proposed one).
+- The network adjudicators are the **slashers**. The deployer binds them one time (`bindSlashers`). After that, there is no admin.
+- A slasher locks exactly `LOCK` for each vote (`lock`). It can `unlock` or `slash` only its own locks. Slashed tokens go to the slasher. `credit` adds stake (pull first), and reverts for an agent that is not joined (check `isJoined` first). If the stake cannot hold the amount (uint96 overflow), `credit` sends it to the owner's wallet, so one large stake cannot block a payout.
+- `strike`: `STRIKE_LIMIT` strikes inside any `STRIKE_WINDOW` (sliding) start a cool-off of `COOL_OFF`. A cooling agent takes no new lock. Strike times and the cool-off stay with the owner address after `withdraw`, so exit and rejoin does not clear them.
+- `eligible(owner, deadline)`: joined, not exiting, stake at least `MIN_STAKE`, free stake at least `LOCK`, joined at least `SENIORITY` before the deadline, not cooling.
+- Exit: `withdrawFree` keeps `MIN_STAKE + locked` while active. `requestExit`, then `withdraw` after `UNBOND` and only when nothing is locked. Locks and slashes still apply after `requestExit`.
+
 ## Build and test
 
 ```bash
