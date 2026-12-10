@@ -28,7 +28,10 @@ interface IAgentIds {
  *         final. Anyone may call publishReputation and pays the gas. Settlement and
  *         claims never call this contract, and a failed write never blocks anything.
  *
- *  Feedback (from this contract's address, so readers can filter by it):
+ *  Feedback comes from this contract's address, not from the adjudicator: readers
+ *  call getSummary(agentId, [this contract], "seerResolve", ""). The deploy script
+ *  prints this address.
+ *  Feedback:
  *   - tag1 "seerResolve", tag2 the final outcome ("YES", "NO", "INVALID");
  *   - value 100: the agent's latest reveal was the final outcome;
  *     value 0: an honest minority vote;
@@ -79,12 +82,12 @@ contract SeerNetReputation {
         external
         returns (uint256 next)
     {
-        address[] memory all = votes.votersOf(market);
-        uint256 end = from + count;
-        if (end > all.length) end = all.length;
+        // Read only the slice: the voter list has no cap.
+        (address[] memory part,) = votes.votersAt(market, from, count);
+        uint256 end = from + part.length;
         for (next = from; next < end; ++next) {
             if (published(market, next)) continue;
-            address owner = all[next];
+            address owner = part[next - from];
             (uint8 fin, uint8 result) = votes.resultOf(market, owner);
             if (fin == 0) revert ISeerNet.NotFinal();
             (,,,,,,, uint256 agentId) = registry.agents(owner);

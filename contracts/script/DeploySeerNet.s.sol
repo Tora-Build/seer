@@ -163,6 +163,13 @@ contract DeploySeerNet is Script {
         console2.log("challengeWindow    ", uint256(c.challengeWindow));
         console2.log("profileHash");
         console2.logBytes32(d.adjudicator.profileHash());
+        // Agents scan NetOpened logs from here (seer-agent config.toml from_block).
+        console2.log("from_block (agents)", block.number);
+        if (address(d.reputation) != address(0)) {
+            console2.log(
+                "ERC-8004 readers: getSummary(agentId, [SeerNetReputation], \"seerResolve\", \"\")"
+            );
+        }
         console2.log(
             "Next: the node admin calls setAdjudicatorAllowed(<SeerNetAdjudicator>, true)."
         );

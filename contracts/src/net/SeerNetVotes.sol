@@ -46,13 +46,14 @@ interface INetAdjudicator {
  *   - commit phase  [roundStart, roundStart + COMMIT_PHASE)
  *   - reveal phase  [roundStart + COMMIT_PHASE, roundStart + ROUND)
  *   - then anyone may call finalize.
- *  Round 0 starts at the market deadline. A TOO_EARLY supermajority opens the next
- *  round at the finalize time, at most MAX_ROUND times. After that, a TOO_EARLY
- *  supermajority gives INVALID.
+ *  Round 0 starts at resolveAfter (the deadline or later). A TOO_EARLY
+ *  supermajority opens the next round at the finalize time, at most MAX_ROUND
+ *  times. After that, a TOO_EARLY supermajority gives INVALID. So every round
+ *  starts at or after resolveAfter, and INVALID can never win before it.
  *
- *  Time rule: in a round that starts before resolveAfter, a vote may be YES, NO
- *  or TOO_EARLY. In a round that starts at or after resolveAfter, YES, NO or
- *  INVALID.
+ *  Time rule: in a round that starts before resolveAfter, only TOO_EARLY (no round
+ *  does now; the check stays as a guard). From resolveAfter on: YES, NO, INVALID
+ *  or TOO_EARLY (the result is not public yet).
  *
  *  Challenge (net-4): in the network answer's veto window anyone may post a bond
  *  (challenge). One re-vote round runs at once. A re-vote supermajority for
@@ -63,12 +64,16 @@ interface INetAdjudicator {
  *  latest reveal (in a round that counts):
  *   - F: a winner, shares the market's money;
  *   - the attested answer of its round, and F differs: the lock is slashed (half
- *     to the challenger if right, else to the IMD committer of the final answer;
- *     half to the market's money);
+ *     to the reward, half to the market's money);
  *   - another outcome: an honest minority, no pay, one strike;
  *   - no reveal, or a proven leak: the lock is slashed.
- *  The challenger gets the bond back when F differs from the challenged answer
- *  (or on a timeout), else the bond goes to the market's money.
+ *  An agent in the attested majority (F_MAJORITY) is slashed when F differs from
+ *  the attested answer, also when it votes again in the re-vote. A new vote
+ *  cannot undo the attested vote.
+ *  The reward goes to the committer of the IMD request whose answer settled the
+ *  market; with no IMD answer, to the challenger whose re-vote changed the answer.
+ *  The challenger gets the bond back (claimBond) when F differs from the
+ *  challenged answer (or on a timeout), else the bond goes to the market's money.
  *
  *  Money of one market: `collected` (the bounty, slashed locks, lost bond) and
  *  `paid`; `reward` and `rewardPaid` for the challenger or IMD committer. Every
@@ -110,6 +115,7 @@ contract SeerNetVotes is ReentrancyGuard {
     uint8 public constant F_REVEALED = 4;
     uint8 public constant F_SLASHED = 8; // proven leak: barred from this market
     uint8 public constant F_WINNER = 16; // revealed the final outcome
+    uint8 public constant F_MAJORITY = 32; // in the attested majority, then voted again
 
     uint8 public constant PAY_APPROVE = 0;
     uint8 public constant PAY_3009 = 1;
@@ -199,15 +205,16 @@ contract SeerNetVotes is ReentrancyGuard {
             revert ISeerNet.BadQuestion();
         }
         uint64 ra = cfg.resolveAfter == 0 ? st.deadline : cfg.resolveAfter;
+        // Round 0 starts at resolveAfter, and it must fit before the limit.
         if (
             ra < st.deadline || ra > st.deadline + MAX_RESOLVE_DELAY
-                || uint256(st.deadline) + ROUND >= adjudicator.netLimit(market)
+                || uint256(ra) + ROUND >= adjudicator.netLimit(market)
         ) revert ISeerNet.BadTimes();
         address creator = t.creator();
 
         n.creator = creator;
         n.state = uint8(ISeerNet.NetState.VOTING);
-        n.roundStart = st.deadline;
+        n.roundStart = ra;
         n.resolveAfter = ra;
         n.bounty = cfg.bounty;
         n.collected = cfg.bounty;
@@ -319,7 +326,7 @@ contract SeerNetVotes is ReentrancyGuard {
     }
 
     /// @notice The creator adds a clarification before the deadline (so before the
-    ///         first commit). Each one changes clarificationsRoot, which every
+    ///         first commit, which is at resolveAfter or later). Each one changes clarificationsRoot, which every
     ///         commit hash includes. At most MAX_CLARIFICATIONS.
     function postClarification(address market, bytes32 textHash, string calldata uri)
         external
@@ -327,9 +334,9 @@ contract SeerNetVotes is ReentrancyGuard {
         ISeerNet.NetMarket storage n = _markets[market];
         if (n.state == 0) revert ISeerNet.NotNetMarket();
         if (msg.sender != n.creator) revert ISeerNet.NotCreator();
-        // Round 0 starts at the deadline and no round has started yet.
+        // Before the deadline, so no round has started yet.
         if (
-            n.round != 0 || block.timestamp >= n.roundStart
+            block.timestamp >= _st(market).deadline
                 || n.clarifications >= MAX_CLARIFICATIONS
         ) revert ISeerNet.ClarificationsClosed();
         uint8 i = n.clarifications++;
@@ -367,6 +374,8 @@ contract SeerNetVotes is ReentrancyGuard {
             if (f & F_REVEALED == 0) revert ISeerNet.MissedReveal();
             // A new vote replaces the agent's latest reveal in the payout count.
             if (v.round >= n.base) --n.last[v.outcome];
+            // Keep the attested vote: a re-vote cannot undo it (see _classify).
+            if (v.round == n.ansRound && v.outcome == n.netOutcome) f |= F_MAJORITY;
         }
         if (f & F_LOCKED == 0) {
             if (!registry.eligible(owner, st.deadline)) revert ISeerNet.NotEligible();
@@ -529,8 +538,13 @@ contract SeerNetVotes is ReentrancyGuard {
         if (top != 0 && top != n.reOutcome) {
             IAdjudicator.MarketState memory st = _st(market);
             uint8 a = _netAnswer(market);
-            // Only a live network answer in its window can change (not after IMD).
-            if (a == 1 && st.phase == 3 && block.timestamp < st.vetoEndsAt) {
+            // Only a live network answer in its window can change (not after IMD),
+            // and only while a new NET_VETO window still fits (reviseNet keeps at
+            // least NET_VETO for the guardian and IMD).
+            if (
+                a == 1 && st.phase == 3 && block.timestamp < st.vetoEndsAt
+                    && block.timestamp < adjudicator.netLimit(market)
+            ) {
                 reversed = true;
                 n.reOutcome = top;
             }
@@ -676,6 +690,9 @@ contract SeerNetVotes is ReentrancyGuard {
                 uint96 half = LOCK / 2;
                 n.reward += half;
                 n.collected += LOCK - half;
+                // A majority agent that switched to F is not a winner: winners share
+                // among fewer (they may claim again).
+                if (v.outcome == fin && v.round >= n.base) --n.last[fin];
             }
             v.flags = f;
         }
@@ -724,11 +741,11 @@ contract SeerNetVotes is ReentrancyGuard {
         token.safeTransfer(n.creator, amount);
     }
 
-    /// @notice Pays the reward (half of each reversed-majority slash, plus the bond
-    ///         back) to its owner: the challenger when the final outcome differs from
-    ///         the challenged answer (or on a timeout); else the committer of the IMD
-    ///         request whose answer settled the market (`requestId`, checked here).
-    ///         Anyone may call it. Call again for reward from later claims.
+    /// @notice Pays the reward (half of each reversed-majority slash) to its owner:
+    ///         the committer of the IMD request whose answer settled the market
+    ///         (`requestId`, checked here); with no IMD answer, the challenger when
+    ///         the re-vote changed the answer. Anyone may call it. Call again for
+    ///         reward from later claims.
     function claimReward(address market, bytes32 requestId)
         external
         nonReentrant
@@ -737,19 +754,34 @@ contract SeerNetVotes is ReentrancyGuard {
         ISeerNet.NetMarket storage n = _markets[market];
         uint8 fin = _sync(market, n);
         address to = n.challenger;
-        if (to == address(0) || fin == n.netOutcome) {
-            uint32 rank = adjudicator.answerRankOf(market);
+        uint32 rank = adjudicator.answerRankOf(market);
+        if (rank != 0) {
+            // The IMD payer first: a challenger cannot take its reward.
             if (
-                rank == 0 || adjudicator.commitRank(market, requestId) != rank
+                adjudicator.commitRank(market, requestId) != rank
                     || !adjudicator.spent(market, requestId)
             ) revert ISeerNet.NotRewarded();
             to = adjudicator.committerOf(market, requestId);
+        } else if (to == address(0) || fin == n.netOutcome) {
+            revert ISeerNet.NotRewarded();
         }
         amount = n.reward - n.rewardPaid;
         if (amount == 0) revert ISeerNet.NothingToClaim();
         n.rewardPaid = n.reward;
         emit ISeerNet.RewardClaimed(market, to, amount);
         token.safeTransfer(to, amount);
+    }
+
+    /// @notice Pays the bond back to the challenger when the final outcome differs
+    ///         from the challenged answer, or on a timeout. Anyone may call it.
+    function claimBond(address market) external nonReentrant returns (uint96 amount) {
+        ISeerNet.NetMarket storage n = _markets[market];
+        _sync(market, n);
+        amount = n.bond;
+        if (amount == 0) revert ISeerNet.NothingToClaim();
+        n.bond = 0;
+        emit ISeerNet.RewardClaimed(market, n.challenger, amount);
+        token.safeTransfer(n.challenger, amount);
     }
 
     // ---------------------------------------------------------------- helpers
@@ -764,8 +796,9 @@ contract SeerNetVotes is ReentrancyGuard {
     }
 
     /// @dev Checks the market is final and returns F (0: no adjudicated outcome).
-    ///      The first time, it settles the bond: back to the challenger (into the
-    ///      reward) when F differs from the challenged answer, else into `collected`.
+    ///      The first time, it settles the bond: it stays in `bond` for the
+    ///      challenger (claimBond) when F differs from the challenged answer, else it
+    ///      goes into `collected` and `bond` is 0.
     function _sync(address market, ISeerNet.NetMarket storage n)
         internal
         returns (uint8 fin)
@@ -776,8 +809,10 @@ contract SeerNetVotes is ReentrancyGuard {
         if (n.bond != 0 && !n.bondDone) {
             n.bondDone = true;
             bool right = fin != n.netOutcome;
-            if (right) n.reward += n.bond;
-            else n.collected += n.bond;
+            if (!right) {
+                n.collected += n.bond;
+                n.bond = 0;
+            }
             emit ISeerNet.BondSettled(market, n.challenger, right);
         }
     }
@@ -793,15 +828,18 @@ contract SeerNetVotes is ReentrancyGuard {
         if (f & F_SLASHED != 0) return C_LEAKED;
         if (f & F_COMMITTED == 0) return C_PAYOUT;
         if (f & F_REVEALED == 0) return C_MISSED;
+        if (fin == 0) return C_NEUTRAL;
+        // A guardian veto of the network answer is not a reversal: no slash then.
+        uint8 a = _netAnswer(market);
+        // In the attested majority, and F reversed it: a later vote does not help.
+        if (f & F_MAJORITY != 0 && a != 3 && fin != n.netOutcome) return C_REVERSED;
         uint8 o = v.outcome;
-        if (fin == 0 || v.round < n.base || o == uint8(ISeerNet.Outcome.TOO_EARLY)) {
+        if (v.round < n.base || o == uint8(ISeerNet.Outcome.TOO_EARLY)) {
             return C_NEUTRAL;
         }
         if (o == fin) return C_WIN;
-        // The answer attested from the agent's round. A guardian veto of the network
-        // answer is not a reversal: no slash then.
+        // The answer attested from the agent's round.
         uint8 att;
-        uint8 a = _netAnswer(market);
         if (a != 3) {
             if (v.round == n.ansRound) att = n.netOutcome;
             else if (n.revote != 0 && v.round == n.ansRound + 1) att = n.reOutcome;
@@ -868,18 +906,15 @@ contract SeerNetVotes is ReentrancyGuard {
             || block.timestamp >= uint256(n.roundStart) + ROUND;
     }
 
-    /// @notice Time rule: before resolveAfter, YES, NO or TOO_EARLY; from
-    ///         resolveAfter on, YES, NO or INVALID. The round start decides.
+    /// @notice Time rule: before resolveAfter, only TOO_EARLY; from resolveAfter on,
+    ///         YES, NO, INVALID or TOO_EARLY. The round start decides.
     function allowed(uint8 outcome, uint64 roundStart, uint64 resolveAfter)
         internal
         pure
         returns (bool)
     {
-        if (outcome == 0 || outcome > uint8(ISeerNet.Outcome.TOO_EARLY)) {
-            return false;
-        }
-        if (roundStart < resolveAfter) return outcome != uint8(ISeerNet.Outcome.INVALID);
-        return outcome != uint8(ISeerNet.Outcome.TOO_EARLY);
+        if (roundStart < resolveAfter) return outcome == uint8(ISeerNet.Outcome.TOO_EARLY);
+        return outcome != 0 && outcome <= uint8(ISeerNet.Outcome.TOO_EARLY);
     }
 
     /// @notice Outcome to market outcome: YES 1, NO 0, INVALID 2.
@@ -914,6 +949,24 @@ contract SeerNetVotes is ReentrancyGuard {
     /// @notice Owners that took a lock on a market, in order.
     function votersOf(address market) external view returns (address[] memory) {
         return _voters[market];
+    }
+
+    /// @notice Voters [from, from + count) of a market (fewer at the end), and the
+    ///         voter count. Copies only the slice.
+    function votersAt(address market, uint256 from, uint256 count)
+        external
+        view
+        returns (address[] memory out, uint256 total)
+    {
+        address[] storage all = _voters[market];
+        total = all.length;
+        uint256 end = from + count;
+        if (end > total) end = total;
+        if (from > end) from = end;
+        out = new address[](end - from);
+        for (uint256 i; i < out.length; ++i) {
+            out[i] = all[from + i];
+        }
     }
 
     /// @notice Time after which reclaimBounty works in every case.

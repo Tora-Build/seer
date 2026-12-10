@@ -169,9 +169,13 @@ contract SeerNetForkTest is NodeAFork {
         adj.settle(market);
         assertEq(ITruthMarket(market).winningOutcome(), 0);
         for (uint256 i; i < 3; ++i) votes.claim(market, agents[i]);
-        assertEq(stable.balanceOf(agents[0]), 10e6); // they switched: winners
-        votes.claimReward(market, bytes32(0));
-        assertEq(stable.balanceOf(chal), 10e6); // right: bond back
+        // They were the attested YES majority: switching in the re-vote does not
+        // undo it. Slashed, no pay.
+        assertEq(stable.balanceOf(agents[0]), 0);
+        uint256 half = uint256(votes.LOCK()) / 2;
+        votes.claimReward(market, bytes32(0)); // no IMD answer: the challenger
+        votes.claimBond(market); // right: bond back
+        assertEq(stable.balanceOf(chal), 10e6 + 3 * half);
     }
 
     /// publishReputation writes to the real ERC-8004 ReputationRegistry (v2.0.0)

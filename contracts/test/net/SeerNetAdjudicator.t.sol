@@ -272,10 +272,10 @@ contract SeerNetAdjudicatorTest is NetBase {
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.BadReveal.selector);
         votes.revealVote(m, YES, bytes32("x"), _salt(agents[0]), "");
-        // TOO_EARLY is not allowed when the round starts at resolveAfter
+        // not an Outcome
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.OutcomeNotAllowed.selector);
-        votes.revealVote(m, TOO_EARLY, EV, _salt(agents[0]), "");
+        votes.revealVote(m, 0, EV, _salt(agents[0]), "");
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.OutcomeNotAllowed.selector);
         votes.revealVote(m, 5, EV, _salt(agents[0]), "");
@@ -504,19 +504,18 @@ contract SeerNetAdjudicatorTest is NetBase {
         votes.openNet(m, _cfg(DEADLINE + 2 days, BOUNTY), 0, "");
     }
 
-    /// Before resolveAfter, INVALID is not allowed; a TOO_EARLY supermajority opens
-    /// a new round; old voters vote again on their lock.
+    /// Round 0 starts at resolveAfter. A TOO_EARLY supermajority opens a new round;
+    /// old voters vote again on their lock; a missed reveal bars the agent.
     function test_tooEarly_reopens() public {
         _openLate();
-        vm.warp(DEADLINE);
+        uint64 ra = DEADLINE + 2 days;
+        assertEq(votes.netMarket(m).roundStart, ra);
+        vm.warp(ra);
         for (uint256 i; i < 3; ++i) _commit(agents[i], TOO_EARLY);
         _commit(agents[3], INVALID);
-        vm.warp(DEADLINE + COMMIT);
-        vm.prank(agents[3]);
-        vm.expectRevert(ISeerNet.OutcomeNotAllowed.selector);
-        votes.revealVote(m, INVALID, EV, _salt(agents[3]), "");
+        vm.warp(ra + COMMIT);
         for (uint256 i; i < 3; ++i) _reveal(agents[i], TOO_EARLY);
-        vm.warp(DEADLINE + COMMIT + REVEAL);
+        vm.warp(ra + COMMIT + REVEAL);
         votes.finalize(m);
         ISeerNet.NetMarket memory n = votes.netMarket(m);
         assertEq(n.round, 1);
@@ -537,10 +536,12 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(rounds[1], 0);
     }
 
-    /// After MAX_ROUND reopens, a TOO_EARLY supermajority gives INVALID.
+    /// After MAX_ROUND reopens, a TOO_EARLY supermajority gives INVALID, and only
+    /// after resolveAfter.
     function test_tooEarly_capGivesInvalid() public {
+        uint64 ra = DEADLINE + 1 days;
         vm.prank(CREATOR);
-        votes.openNet(m, _cfg(DEADLINE + 3 days, BOUNTY), 0, "");
+        votes.openNet(m, _cfg(ra, BOUNTY), 0, "");
         for (uint256 r; r < 3; ++r) {
             _round(_outs(TOO_EARLY, TOO_EARLY, TOO_EARLY));
             votes.finalize(m);
@@ -549,6 +550,7 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(_state(), uint8(ISeerNet.NetState.ATTESTED));
         assertEq(votes.netMarket(m).netOutcome, INVALID);
         assertEq(adj.getMarketState(m).outcome, 2);
+        assertGe(block.timestamp, ra + 3 * (COMMIT + REVEAL));
         // the whole timeline fits before the market timeout
         _settle();
         assertLt(block.timestamp, DEADLINE + BUF);
@@ -559,18 +561,56 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(reg.strikesInWindow(agents[0]), 0);
     }
 
-    /// From resolveAfter on, TOO_EARLY is not allowed.
-    function test_tooEarly_notAfterResolveAfter() public {
+    /// Time rule: before resolveAfter no vote can be committed, so no YES or NO (and
+    /// no INVALID) can win before it. From resolveAfter on, all four are allowed.
+    function test_timeRule_noVoteBeforeResolveAfter() public {
+        uint64 ra = DEADLINE + 3 days;
+        vm.prank(CREATOR);
+        votes.openNet(m, _cfg(ra, BOUNTY), 0, "");
+        assertEq(votes.netMarket(m).roundStart, ra);
+        vm.warp(DEADLINE);
+        bytes32 h = votes.commitHashOf(agents[0], m, YES, EV, _salt(agents[0]));
+        vm.prank(agents[0]);
+        vm.expectRevert(ISeerNet.WrongPhase.selector);
+        votes.commitVote(m, h);
+        vm.warp(ra - 1);
+        vm.prank(agents[0]);
+        vm.expectRevert(ISeerNet.WrongPhase.selector);
+        votes.commitVote(m, h);
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        _settle();
+        assertGe(block.timestamp, ra);
+        assertEq(ITruthMarket(m).winningOutcome(), 1);
+    }
+
+    /// From resolveAfter on, TOO_EARLY is still allowed (the result may not be
+    /// public yet).
+    function test_tooEarly_allowedAfterResolveAfter() public {
         vm.prank(CREATOR);
         votes.openNet(m, _cfg(DEADLINE + 10 hours, BOUNTY), 0, "");
         _round(_outs(TOO_EARLY, TOO_EARLY, TOO_EARLY));
         votes.finalize(m);
-        vm.warp(block.timestamp);
-        _commit(agents[0], TOO_EARLY);
-        vm.warp(block.timestamp + COMMIT);
-        vm.prank(agents[0]);
-        vm.expectRevert(ISeerNet.OutcomeNotAllowed.selector);
-        votes.revealVote(m, TOO_EARLY, EV, _salt(agents[0]), "");
+        assertEq(votes.netMarket(m).round, 1);
+    }
+
+    /// openNet refuses a resolveAfter whose first round cannot end before the
+    /// network limit.
+    function test_open_resolveAfterMustFit() public {
+        uint256 lim = adj.netLimit(m);
+        // With a short buffer, deadline + 3 days + ROUND passes the limit.
+        address mk = address(new NetMockMarket(address(this), address(adj), CREATOR, SQF, DEADLINE, 4 days));
+        adj.configureMarket(
+            mk, abi.encode(CREATOR, DEADLINE, abi.encode(SQF, uint64(1), FROM, FROM, uint16(5), uint16(3)))
+        );
+        uint256 lim2 = adj.netLimit(mk);
+        assertLt(lim2, lim);
+        uint64 bad = uint64(lim2 - (COMMIT + REVEAL));
+        vm.prank(CREATOR);
+        vm.expectRevert(ISeerNet.BadTimes.selector);
+        votes.openNet(mk, _cfg(bad, 0), 0, "");
+        vm.prank(CREATOR);
+        votes.openNet(mk, _cfg(bad - 1, 0), 0, "");
     }
 
     // ─── leak ──────────────────────────────────────────────────────

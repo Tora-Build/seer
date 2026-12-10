@@ -66,10 +66,10 @@ interface ISeerNet {
         uint8 ansRound; // round that gave the network answer
         uint8 reOutcome; // network answer that stands after the re-vote
         uint8 revote; // 0 none, 1 running, 2 done
-        bool bondDone; // the bond went to the challenger's reward or to `collected`
+        bool bondDone; // the bond is settled: kept for the challenger, or in `collected`
         address challenger;
-        uint96 bond;
-        uint96 reward; // for the challenger (if right) or the IMD override committer
+        uint96 bond; // the bond; 0 once it went to `collected` or back (claimBond)
+        uint96 reward; // for the IMD committer of the final answer, else the challenger
         uint96 rewardPaid;
     }
 
@@ -79,7 +79,7 @@ interface ISeerNet {
         uint96 paid; // bounty paid to this agent
         uint8 round; // round of the last commit
         uint8 outcome; // revealed Outcome
-        uint8 flags; // see SeerNetVotes F_*
+        uint8 flags; // see SeerNetVotes F_* (F_MAJORITY 32: attested majority, voted again)
     }
 
     // ---------------------------------------------------------------- events

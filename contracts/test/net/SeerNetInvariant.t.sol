@@ -201,6 +201,12 @@ contract NetHandler is Test {
         } catch {}
     }
 
+    function bond(uint256 mk) external {
+        try votes.claimBond(_m(mk)) {
+            ok["bond"]++;
+        } catch {}
+    }
+
     function reclaim(uint256 mk) external {
         try votes.reclaimBounty(_m(mk)) {
             ok["reclaim"]++;
@@ -313,8 +319,9 @@ contract SeerNetInvariantTest is NetBase {
             ISeerNet.NetMarket memory n = votes.netMarket(mks[i]);
             assertLe(n.paid, n.collected);
             assertLe(n.rewardPaid, n.reward);
-            owed += n.collected - n.paid + n.reward - n.rewardPaid;
-            if (!n.bondDone) owed += n.bond;
+            // `bond` holds the bond until it moves into `collected` or back to the
+            // challenger (claimBond); then it is 0.
+            owed += n.collected - n.paid + n.reward - n.rewardPaid + n.bond;
         }
         // Exact: no money is lost or made (leak rewards leave at once).
         assertEq(usdg.balanceOf(address(votes)), owed);
@@ -369,7 +376,8 @@ contract SeerNetInvariantTest is NetBase {
                 " leak ", vm.toString(handler.ok("leak")),
                 " reclaim ", vm.toString(handler.ok("reclaim")),
                 " challenge ", vm.toString(handler.ok("challenge")),
-                " reward ", vm.toString(handler.ok("reward"))
+                " reward ", vm.toString(handler.ok("reward")),
+                " bond ", vm.toString(handler.ok("bond"))
             )
         );
     }

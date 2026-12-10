@@ -32,9 +32,9 @@ import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
  *  Challenge (net-4): in the NET_VETO window anyone may post a bond on `votes`
  *  (SeerNetVotes.challenge). `votes` then extends the veto window here
  *  (challengeNet) for one re-vote round plus one more NET_VETO window. A re-vote
- *  supermajority for another outcome replaces the network answer (reviseNet). In
- *  the whole extended window an IMD answer may still replace it: IMD is the last
- *  step.
+ *  supermajority for another outcome replaces the network answer (reviseNet), with
+ *  at least NET_VETO left for the new answer. In the whole extended window an IMD
+ *  answer may still replace it: IMD is the last step.
  *
  *  IMD override: when an IMD answer replaces the network answer, OverrideFlagged
  *  is emitted. The market settles on it only after the IMD answer's veto window
@@ -158,12 +158,18 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
     }
 
     /// @notice `votes` replaces the network answer with the re-vote's answer. The
-    ///         veto window keeps its end, so IMD may still replace the new answer.
+    ///         veto window keeps its end, but the new answer always gets at least
+    ///         NET_VETO, so the guardian and IMD may still act on it, whenever
+    ///         finalize comes. The longer window must fit before the timeout.
     function reviseNet(address market, uint8 outcome, bytes32 digest) external {
         MarketState storage st = _liveNet(market);
         require(outcome <= OUTCOME_INVALID, ISeerNet.WrongPhase());
         netAnswerOf[market].outcome = outcome;
         uint64 window = st.vetoEndsAt - uint64(block.timestamp);
+        if (window < NET_VETO) {
+            _requireAnswerable(market, NET_VETO);
+            window = NET_VETO;
+        }
         ITruthMarket(market).veto();
         _attest(market, outcome, digest, window);
     }
