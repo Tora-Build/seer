@@ -52,6 +52,21 @@ What it does:
 - `eligible(owner, deadline)`: joined, not exiting, stake at least `MIN_STAKE`, free stake at least `LOCK`, joined at least `SENIORITY` before the deadline, not cooling.
 - Exit: `withdrawFree` keeps `MIN_STAKE + locked` while active. `requestExit`, then `withdraw` after `UNBOND` and only when nothing is locked. Locks and slashes still apply after `requestExit`.
 
+## Agent network (in progress): SeerNetAdjudicator and SeerNetVotes
+
+Not deployed. `src/net/SeerNetAdjudicator.sol` is `SeerIMDAdjudicatorV4` (profile `seer-net`, no bell). Its constructor creates `src/net/SeerNetVotes.sol`, the vote book. Bind `votes()` as the registry slasher. Two contracts keep each one under 24,576 bytes.
+
+- A market that the creator does not open acts as V4.
+- `openNet` (creator, before the deadline): the question bytes (hash must be the market's, at most 8139 bytes), `resolutionSpecHash`, `resolveAfter` and a bounty. The bounty is paid by approve, by EIP-3009 `receiveWithAuthorization` (nonce bound to the config), or by Permit2 with the witness `SeerBounty(market, resolutionSpecHash, resolveAfter)`. A relayer can send the two signed ways.
+- `postClarification` (creator, before the deadline, at most 8). The root goes into every commit hash.
+- Round: commit 12 h from the deadline, then reveal 6 h. Commit hash = `keccak256(abi.encode(owner, votes, chainid, market, questionHash, clarificationsRoot, outcome, evidenceHash, salt))`. The owner or its operator votes. The first commit checks `eligible` and locks `LOCK`.
+- Outcomes: 1 YES, 2 NO, 3 INVALID, 4 TOO_EARLY. A round that starts before `resolveAfter` takes YES, NO or TOO_EARLY. A later round takes YES, NO or INVALID.
+- `finalize` (anyone): 3 reveals or more and `3 * votes >= 2 * revealed` attest the answer on the adjudicator with a 24 h window (rank 0). TOO_EARLY opens a new round (at most 2 times, then INVALID). Otherwise the market stays ACTIVE for the V4 IMD path.
+- In the 24 h window anyone can commit and relay an IMD answer. It replaces the network answer. A guardian veto of the network answer sends the market back to ACTIVE.
+- `reportLeak` in the commit phase: the leaker loses its lock and gets a strike. The reporter gets half.
+- `claim` (anyone, after the market is final): the voters of the final outcome share the market's money. Other voters get a strike and no pay, with no slash. A missed reveal is slashed. `reclaimBounty` sends unpaid money to the creator when there is no winner, or 30 days after the timeout.
+- Reads: `resultFor` (Reality.eth bytes32), `isFinalized`, `getExpectedPayouts`, `getFinalAnswerIfMatches`, `getQuestion`, `ready`, and the ERC-8033 shape `getResolution`, `getCommits`, `getReveals`.
+
 ## Build and test
 
 ```bash
