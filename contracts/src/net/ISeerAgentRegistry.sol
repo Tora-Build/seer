@@ -33,6 +33,8 @@ interface ISeerAgentRegistry {
     error CoolingOff();
     error OverLock();
     error NotAgent();
+    error Expired();
+    error BadSignature();
 
     // ---------------------------------------------------------------- events
 
@@ -53,6 +55,7 @@ interface ISeerAgentRegistry {
     event CreditedToWallet(address indexed owner, address indexed slasher, uint96 amount);
     event Struck(address indexed owner, uint8 strikes, uint64 coolUntil);
     event SlashersBound(address[] slashers);
+    event Tallied(address indexed owner, bool correct, uint32 votes, uint32 wins);
 
     // ---------------------------------------------------------------- slasher
 
@@ -74,6 +77,10 @@ interface ISeerAgentRegistry {
     /// @notice Records a strike. Enough strikes in the window start a cool-off.
     function strike(address owner) external;
 
+    /// @notice Adds one counted vote to the owner's track record. `correct` is true
+    ///         if the vote matched the final outcome. The record stays after withdraw.
+    function tally(address owner, bool correct) external;
+
     // ---------------------------------------------------------------- views
 
     /// @notice Returns the owner for a caller: the caller if it is an owner, else
@@ -91,6 +98,13 @@ interface ISeerAgentRegistry {
 
     /// @notice Number of strikes in the last STRIKE_WINDOW.
     function strikesInWindow(address owner) external view returns (uint8);
+
+    /// @notice The owner's track record: counted votes, correct votes, and strikes
+    ///         in the window. An adjudicator can use it for a per-market minimum.
+    function trackRecord(address owner)
+        external
+        view
+        returns (uint32 votes, uint32 wins, uint8 strikes);
 
     /// @notice Amount that slasher `by` holds locked on `owner`.
     function lockedBy(address by, address owner) external view returns (uint96);

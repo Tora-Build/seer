@@ -4,8 +4,15 @@ pragma solidity ^0.8.33;
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 import {ReentrancyGuard} from "@openzeppelin/contracts/utils/ReentrancyGuard.sol";
+import {Nonces} from "@openzeppelin/contracts/utils/Nonces.sol";
+import {EIP712} from "@openzeppelin/contracts/utils/cryptography/EIP712.sol";
+import {
+    SignatureChecker
+} from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {IIdentityRegistry} from "src/net/IIdentityRegistry.sol";
 import {ISeerAgentRegistry} from "src/net/ISeerAgentRegistry.sol";
+import {IERC3009} from "src/net/IERC3009.sol";
+import {IPermit2} from "src/net/IPermit2.sol";
 
 /**
  * @title SeerAgentRegistry
@@ -22,10 +29,19 @@ import {ISeerAgentRegistry} from "src/net/ISeerAgentRegistry.sol";
  *  - Strikes use a sliding window. STRIKE_LIMIT strikes in any STRIKE_WINDOW start
  *    a cool-off of COOL_OFF. An agent that cools off cannot take a new lock.
  *  - Exit: requestExit, then withdraw after UNBOND when no stake is locked.
- *    Strike times and the cool-off stay with the owner address after withdraw, so a
- *    rejoin does not clear them.
+ *    Strike times, the cool-off and the track record stay with the owner address
+ *    after withdraw, so a rejoin does not clear them.
+ *  - Three ways to pay stake in: plain approve, EIP-3009 receiveWithAuthorization
+ *    (real USDG), and Permit2 permitWitnessTransferFrom (any ERC-20). With the two
+ *    signed ways, a relayer can send the transaction for the owner. The owner's
+ *    signature binds the action (operator, agentId, amount), so a relayer cannot
+ *    change it.
+ *  - The owner can also set or remove the operator with an EIP-712 signature
+ *    (ECDSA or ERC-1271, through OZ SignatureChecker).
+ *  - All money paths (withdrawFree, requestExit, withdraw) use msg.sender as the
+ *    owner. An operator is never an owner, so the operator key cannot use them.
  */
-contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard {
+contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonces {
     using SafeERC20 for IERC20;
 
     /// @notice Data for one agent, keyed by owner.
@@ -40,11 +56,57 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard {
         uint256 agentId; // ERC-8004 agent id, 0 = none
     }
 
+    /// @notice Counted votes and correct votes. Written by the slashers.
+    struct Record {
+        uint32 votes;
+        uint32 wins;
+    }
+
+    /// @notice Signature fields for EIP-3009 receiveWithAuthorization.
+    struct Auth {
+        uint256 validAfter;
+        uint256 validBefore;
+        bytes32 salt; // makes the bound nonce unique
+        uint8 v;
+        bytes32 r;
+        bytes32 s;
+    }
+
     /// @notice Ring of the most recent strike times. 0 = empty slot.
     struct Strikes {
         uint64[8] at;
         uint8 next;
     }
+
+    // ---------------------------------------------------------------- constants
+
+    /// @notice Uniswap Permit2. Same address on all chains.
+    IPermit2 public constant PERMIT2 =
+        IPermit2(0x000000000022D473030F116dDEE9F6B43aC78BA3);
+
+    /// @notice Permit2 witness for a join. The cold owner signs the stake, the
+    ///         operator and the agent id in one message.
+    bytes32 public constant STAKE_WITNESS_TYPEHASH =
+        keccak256("SeerStake(address operator,uint256 agentId,uint256 amount)");
+    string internal constant STAKE_WITNESS_TYPE = "SeerStake witness)SeerStake(address operator,uint256 agentId,uint256 amount)"
+        "TokenPermissions(address token,uint256 amount)";
+
+    /// @notice Permit2 witness for a top-up.
+    bytes32 public constant TOPUP_WITNESS_TYPEHASH =
+        keccak256("SeerTopUp(uint256 amount)");
+    string internal constant TOPUP_WITNESS_TYPE = "SeerTopUp witness)SeerTopUp(uint256 amount)"
+        "TokenPermissions(address token,uint256 amount)";
+
+    /// @notice Tags that bind an EIP-3009 nonce to one action.
+    bytes32 public constant JOIN_AUTH_TAG = keccak256("SeerJoin");
+    bytes32 public constant TOPUP_AUTH_TAG = keccak256("SeerTopUp");
+
+    /// @notice EIP-712 types for owner signatures on this registry.
+    bytes32 public constant SET_OPERATOR_TYPEHASH = keccak256(
+        "SetOperator(address owner,address operator,uint256 nonce,uint256 deadline)"
+    );
+    bytes32 public constant REMOVE_OPERATOR_TYPEHASH =
+        keccak256("RemoveOperator(address owner,uint256 nonce,uint256 deadline)");
 
     // ---------------------------------------------------------------- settings
 
@@ -80,6 +142,7 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard {
     uint256 public totalStake;
 
     mapping(address owner => Strikes) internal _strikes;
+    mapping(address owner => Record) internal _records;
 
     // ---------------------------------------------------------------- modifiers
 
@@ -105,7 +168,7 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard {
         uint8 strikeLimit_,
         uint64 strikeWindow_,
         uint64 coolOff_
-    ) {
+    ) EIP712("SeerAgentRegistry", "1") {
         if (address(token_) == address(0)) revert ZeroAddress();
         if (lock_ == 0 || lock_ > minStake_) revert BadConfig();
         if (strikeLimit_ == 0 || strikeLimit_ > 8) revert BadConfig();
@@ -130,82 +193,150 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard {
         external
         nonReentrant
     {
-        Agent storage a = agents[msg.sender];
-        if (a.joinedAt != 0) revert AlreadyJoined();
-        if (ownerOfOp[msg.sender] != address(0)) revert IsOperator();
-        if (amount < MIN_STAKE) revert StakeTooLow();
-        _checkIdentity(agentId);
-
-        a.stake = amount;
-        a.joinedAt = uint64(block.timestamp);
-        a.agentId = agentId;
-        totalStake += amount;
-        emit Joined(msg.sender, amount, agentId, uri);
-
+        _join(msg.sender, amount, agentId, uri);
         token.safeTransferFrom(msg.sender, address(this), amount);
     }
 
-    /// @notice Adds `amount` to the caller's stake. Approve the token first.
-    function topUp(uint96 amount) external nonReentrant onlyJoined(msg.sender) {
-        if (amount == 0) revert ZeroAmount();
-        Agent storage a = agents[msg.sender];
-        a.stake += amount;
-        totalStake += amount;
-        emit ToppedUp(msg.sender, amount, a.stake);
+    /// @notice Joins `owner` with an EIP-3009 authorization (real USDG). Anyone can
+    ///         send it. The owner signs ReceiveWithAuthorization(from = owner,
+    ///         to = this registry, value = amount, nonce = joinNonce(...)).
+    /// @param operator Hot key to propose, or 0. If the caller is this operator, it
+    ///        is set at once (the caller accepts by sending the transaction).
+    function joinWithAuthorization(
+        address owner,
+        uint96 amount,
+        uint256 agentId,
+        address operator,
+        Auth calldata auth
+    ) external nonReentrant {
+        _join(owner, amount, agentId, "");
+        _bindOperator(owner, operator);
+        _receive(
+            owner, amount, joinNonce(owner, operator, agentId, amount, auth.salt), auth
+        );
+    }
 
+    /// @notice Joins `owner` with a Permit2 signature. Anyone can send it. The owner
+    ///         signs PermitWitnessTransferFrom with spender = this registry, the
+    ///         token, `amount`, and the witness SeerStake{operator, agentId, amount}.
+    /// @param operator Hot key to propose, or 0. If the caller is this operator, it
+    ///        is set at once.
+    function joinWithPermit2(
+        address owner,
+        uint96 amount,
+        uint256 agentId,
+        address operator,
+        uint256 nonce,
+        uint256 deadline,
+        bytes calldata sig
+    ) external nonReentrant {
+        _join(owner, amount, agentId, "");
+        _bindOperator(owner, operator);
+        bytes32 witness = keccak256(
+            abi.encode(STAKE_WITNESS_TYPEHASH, operator, agentId, uint256(amount))
+        );
+        _permit2(owner, amount, nonce, deadline, witness, STAKE_WITNESS_TYPE, sig);
+    }
+
+    /// @notice Adds `amount` to the caller's stake. Approve the token first.
+    function topUp(uint96 amount) external nonReentrant {
+        _topUp(msg.sender, amount);
         token.safeTransferFrom(msg.sender, address(this), amount);
+    }
+
+    /// @notice Adds `amount` to `owner`'s stake with an EIP-3009 authorization.
+    ///         The nonce is topUpNonce(owner, amount, salt). Anyone can send it.
+    function topUpWithAuthorization(address owner, uint96 amount, Auth calldata auth)
+        external
+        nonReentrant
+    {
+        _topUp(owner, amount);
+        _receive(owner, amount, topUpNonce(owner, amount, auth.salt), auth);
+    }
+
+    /// @notice Adds `amount` to `owner`'s stake with a Permit2 signature and the
+    ///         witness SeerTopUp{amount}. Anyone can send it.
+    function topUpWithPermit2(
+        address owner,
+        uint96 amount,
+        uint256 nonce,
+        uint256 deadline,
+        bytes calldata sig
+    ) external nonReentrant {
+        _topUp(owner, amount);
+        bytes32 witness = keccak256(abi.encode(TOPUP_WITNESS_TYPEHASH, uint256(amount)));
+        _permit2(owner, amount, nonce, deadline, witness, TOPUP_WITNESS_TYPE, sig);
     }
 
     /// @notice Proposes `newOp` as the operator. `newOp` must call acceptOperator.
     function setOperator(address newOp) external onlyJoined(msg.sender) {
-        if (
-            newOp == address(0) || newOp == msg.sender || ownerOfOp[newOp] != address(0)
-                || agents[newOp].joinedAt != 0
-        ) revert BadOperator();
-        agents[msg.sender].pendingOp = newOp;
-        emit OperatorProposed(msg.sender, newOp);
+        _proposeOperator(msg.sender, newOp);
+    }
+
+    /// @notice Proposes `newOp` for `owner` with the owner's EIP-712 signature of
+    ///         SetOperator(owner, operator, nonce, deadline). Anyone can send it. If
+    ///         the caller is `newOp`, it is set at once.
+    /// @param sig ECDSA signature, or ERC-1271 data if the owner is a contract.
+    function setOperatorBySig(
+        address owner,
+        address newOp,
+        uint256 deadline,
+        bytes calldata sig
+    ) external onlyJoined(owner) {
+        _checkOwnerSig(
+            owner,
+            keccak256(
+                abi.encode(
+                    SET_OPERATOR_TYPEHASH, owner, newOp, _useNonce(owner), deadline
+                )
+            ),
+            deadline,
+            sig
+        );
+        _bindOperator(owner, newOp);
     }
 
     /// @notice The proposed operator accepts. The old operator loses its power.
     function acceptOperator(address owner) external {
-        Agent storage a = agents[owner];
-        if (msg.sender != a.pendingOp || msg.sender == address(0)) {
+        if (msg.sender != agents[owner].pendingOp || msg.sender == address(0)) {
             revert NotPendingOperator();
         }
-        // Check again: the address can have become an op or an owner since the proposal.
-        if (ownerOfOp[msg.sender] != address(0) || agents[msg.sender].joinedAt != 0) {
-            revert BadOperator();
-        }
-        address old = a.op;
-        if (old != address(0)) {
-            delete ownerOfOp[old];
-            emit OperatorRemoved(owner, old);
-        }
-        a.op = msg.sender;
-        a.pendingOp = address(0);
-        ownerOfOp[msg.sender] = owner;
-        emit OperatorSet(owner, msg.sender);
+        _acceptOperator(owner, msg.sender);
     }
 
     /// @notice Removes the operator and the proposed operator at once (for example
     ///         after a key theft).
     function removeOperator() external onlyJoined(msg.sender) {
-        Agent storage a = agents[msg.sender];
-        address old = a.op;
-        address pending = a.pendingOp;
-        if (old == address(0) && pending == address(0)) revert NoOperator();
-        a.op = address(0);
-        a.pendingOp = address(0);
-        if (old != address(0)) {
-            delete ownerOfOp[old];
-            emit OperatorRemoved(msg.sender, old);
-        }
-        if (pending != address(0)) emit PendingOperatorCleared(msg.sender, pending);
+        _removeOperator(msg.sender);
+    }
+
+    /// @notice Same as removeOperator, with the owner's EIP-712 signature of
+    ///         RemoveOperator(owner, nonce, deadline). Anyone can send it, so a cold
+    ///         owner with no gas can still cut off a stolen operator key.
+    function removeOperatorBySig(address owner, uint256 deadline, bytes calldata sig)
+        external
+        onlyJoined(owner)
+    {
+        _checkOwnerSig(
+            owner,
+            keccak256(
+                abi.encode(REMOVE_OPERATOR_TYPEHASH, owner, _useNonce(owner), deadline)
+            ),
+            deadline,
+            sig
+        );
+        _removeOperator(owner);
+    }
+
+    /// @notice Uses up the caller's current signature nonce. This cancels a
+    ///         SetOperator or RemoveOperator signature that is not sent yet.
+    function useNonce() external {
+        _useNonce(msg.sender);
     }
 
     /// @notice Sets the ERC-8004 agent id (0 = none).
     function setAgentId(uint256 agentId) external onlyJoined(msg.sender) {
-        _checkIdentity(agentId);
+        _checkIdentity(msg.sender, agentId);
         agents[msg.sender].agentId = agentId;
         emit AgentIdSet(msg.sender, agentId);
     }
@@ -345,6 +476,16 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard {
         emit Struck(owner, n, a.coolUntil);
     }
 
+    /// @inheritdoc ISeerAgentRegistry
+    function tally(address owner, bool correct) external onlySlasher {
+        Record storage r = _records[owner];
+        uint32 votes = r.votes + 1;
+        uint32 wins = correct ? r.wins + 1 : r.wins;
+        r.votes = votes;
+        r.wins = wins;
+        emit Tallied(owner, correct, votes, wins);
+    }
+
     // ---------------------------------------------------------------- views
 
     /// @inheritdoc ISeerAgentRegistry
@@ -378,6 +519,55 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard {
         return _countStrikes(owner);
     }
 
+    /// @inheritdoc ISeerAgentRegistry
+    function trackRecord(address owner)
+        external
+        view
+        returns (uint32 votes, uint32 wins, uint8 strikes)
+    {
+        Record storage r = _records[owner];
+        return (r.votes, r.wins, _countStrikes(owner));
+    }
+
+    /// @notice The EIP-3009 nonce for joinWithAuthorization. It binds the
+    ///         authorization to this registry, this chain and the join fields.
+    function joinNonce(
+        address owner,
+        address operator,
+        uint256 agentId,
+        uint96 amount,
+        bytes32 salt
+    ) public view returns (bytes32) {
+        return keccak256(
+            abi.encode(
+                JOIN_AUTH_TAG,
+                address(this),
+                block.chainid,
+                owner,
+                operator,
+                agentId,
+                amount,
+                salt
+            )
+        );
+    }
+
+    /// @notice The EIP-3009 nonce for topUpWithAuthorization.
+    function topUpNonce(address owner, uint96 amount, bytes32 salt)
+        public
+        view
+        returns (bytes32)
+    {
+        return keccak256(
+            abi.encode(TOPUP_AUTH_TAG, address(this), block.chainid, owner, amount, salt)
+        );
+    }
+
+    /// @notice The EIP-712 domain separator for owner signatures.
+    function DOMAIN_SEPARATOR() external view returns (bytes32) {
+        return _domainSeparatorV4();
+    }
+
     /// @notice The stored strike times (ring of STRIKE_LIMIT slots, 0 = empty).
     function strikeTimes(address owner) external view returns (uint64[8] memory) {
         return _strikes[owner].at;
@@ -385,12 +575,145 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard {
 
     // ---------------------------------------------------------------- internal
 
-    function _checkIdentity(uint256 agentId) internal view {
+    function _checkIdentity(address owner, uint256 agentId) internal view {
         if (agentId != 0 && IDENTITY != address(0)) {
-            if (IIdentityRegistry(IDENTITY).ownerOf(agentId) != msg.sender) {
+            if (IIdentityRegistry(IDENTITY).ownerOf(agentId) != owner) {
                 revert NotIdentityOwner();
             }
         }
+    }
+
+    /// @dev Writes a new agent. The caller pulls the tokens after this.
+    function _join(address owner, uint96 amount, uint256 agentId, string memory uri)
+        internal
+    {
+        if (owner == address(0)) revert ZeroAddress();
+        Agent storage a = agents[owner];
+        if (a.joinedAt != 0) revert AlreadyJoined();
+        if (ownerOfOp[owner] != address(0)) revert IsOperator();
+        if (amount < MIN_STAKE) revert StakeTooLow();
+        _checkIdentity(owner, agentId);
+
+        a.stake = amount;
+        a.joinedAt = uint64(block.timestamp);
+        a.agentId = agentId;
+        totalStake += amount;
+        emit Joined(owner, amount, agentId, uri);
+    }
+
+    /// @dev Adds to the stake. The caller pulls the tokens after this.
+    function _topUp(address owner, uint96 amount) internal onlyJoined(owner) {
+        if (amount == 0) revert ZeroAmount();
+        Agent storage a = agents[owner];
+        a.stake += amount;
+        totalStake += amount;
+        emit ToppedUp(owner, amount, a.stake);
+    }
+
+    /// @dev Pulls with EIP-3009. The token checks the owner's signature and the
+    ///      nonce, and that this registry is the payee.
+    function _receive(address owner, uint96 amount, bytes32 nonce, Auth calldata auth)
+        internal
+    {
+        IERC3009(address(token))
+            .receiveWithAuthorization(
+                owner,
+                address(this),
+                amount,
+                auth.validAfter,
+                auth.validBefore,
+                nonce,
+                auth.v,
+                auth.r,
+                auth.s
+            );
+    }
+
+    /// @dev Pulls with Permit2. Permit2 checks the owner's signature (ECDSA or
+    ///      ERC-1271), the nonce, the deadline, the witness, and that this registry
+    ///      is the spender.
+    function _permit2(
+        address owner,
+        uint96 amount,
+        uint256 nonce,
+        uint256 deadline,
+        bytes32 witness,
+        string memory witnessType,
+        bytes calldata sig
+    ) internal {
+        PERMIT2.permitWitnessTransferFrom(
+            IPermit2.PermitTransferFrom(
+                IPermit2.TokenPermissions(address(token), amount), nonce, deadline
+            ),
+            IPermit2.SignatureTransferDetails(address(this), amount),
+            owner,
+            witness,
+            witnessType,
+            sig
+        );
+    }
+
+    /// @dev Checks an owner signature (ECDSA or ERC-1271) on this registry's domain.
+    function _checkOwnerSig(
+        address owner,
+        bytes32 structHash,
+        uint256 deadline,
+        bytes calldata sig
+    ) internal view {
+        if (block.timestamp > deadline) revert Expired();
+        if (!SignatureChecker.isValidSignatureNow(
+                owner, _hashTypedDataV4(structHash), sig
+            )) {
+            revert BadSignature();
+        }
+    }
+
+    /// @dev Proposes `op` (0 = do nothing). If the caller is `op`, it accepts now.
+    function _bindOperator(address owner, address op) internal {
+        if (op == address(0)) return;
+        _proposeOperator(owner, op);
+        if (msg.sender == op) _acceptOperator(owner, op);
+    }
+
+    function _proposeOperator(address owner, address newOp) internal {
+        if (
+            newOp == address(0) || newOp == owner || ownerOfOp[newOp] != address(0)
+                || agents[newOp].joinedAt != 0
+        ) revert BadOperator();
+        agents[owner].pendingOp = newOp;
+        emit OperatorProposed(owner, newOp);
+    }
+
+    /// @dev `op` must be the pending operator of `owner`.
+    function _acceptOperator(address owner, address op) internal {
+        // Check again: the address can have become an op or an owner since the proposal.
+        if (ownerOfOp[op] != address(0) || agents[op].joinedAt != 0) {
+            revert BadOperator();
+        }
+        Agent storage a = agents[owner];
+        address old = a.op;
+        if (old != address(0)) {
+            delete ownerOfOp[old];
+            emit OperatorRemoved(owner, old);
+        }
+        a.op = op;
+        a.pendingOp = address(0);
+        ownerOfOp[op] = owner;
+        emit OperatorSet(owner, op);
+    }
+
+    function _removeOperator(address owner) internal {
+        Agent storage a = agents[owner];
+        address old = a.op;
+        address pending = a.pendingOp;
+        if (old == address(0) && pending == address(0)) revert NoOperator();
+        a.op = address(0);
+        a.pendingOp = address(0);
+        if (old != address(0)) {
+            delete ownerOfOp[old];
+            emit OperatorRemoved(owner, old);
+        }
+        if (pending != address(0)) emit PendingOperatorCleared(owner, pending);
     }
 
     /// @dev Counts the stored strikes in [now - STRIKE_WINDOW, now].
