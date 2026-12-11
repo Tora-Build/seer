@@ -14,7 +14,7 @@ use serde_json::{Value, json};
 /// How the owner pays the stake.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, clap::ValueEnum)]
 pub enum Via {
-    /// approve + join: two owner transactions. Works with any token.
+    /// Owner transactions: approve, then join (and setOperator) or topUp. Works with any token.
     Approve,
     /// One EIP-3009 signature (real USDG only). A relayer sends it.
     #[value(name = "3009")]

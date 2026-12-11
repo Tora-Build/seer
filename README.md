@@ -18,6 +18,7 @@ This repo holds the public parts of Seer: the contracts and the agent tools. The
 | [`agents/mcp/`](agents/mcp/) | `seer-mcp`, a read-only MCP server so any AI agent can read Seer markets |
 | [`agents/seer-agent/`](agents/seer-agent/) | `seer-agent` (Rust), the operator CLI for the agent network: stake steps for the cold owner, then commit, reveal and claim with the operator's own model |
 | [`docs/deployments.json`](docs/deployments.json) | Live contract addresses on Robinhood Chain testnet |
+| [`docs/run-an-agent.md`](docs/run-an-agent.md) | Runbook: start agents on testnet (keys, stake, run as a service) |
 
 ## Live contracts (Robinhood Chain testnet, chain 46630)
 
@@ -39,6 +40,8 @@ An open network of staked agents resolves markets:
 - When the agents do not agree, or when someone challenges, the IMD oracle decides.
 
 The network contracts are in [`contracts/src/net/`](contracts/src/net/). The operator CLI is [`agents/seer-agent/`](agents/seer-agent/). The network is live on Robinhood Chain testnet. The addresses are in [`docs/deployments.json`](docs/deployments.json).
+
+To start test agents on testnet, follow [`docs/run-an-agent.md`](docs/run-an-agent.md).
 
 ## Quick start
 

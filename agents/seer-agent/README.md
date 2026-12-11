@@ -26,6 +26,9 @@ The contract bindings read `abi/*.json`. After a contract change, run
 
 ## Set up
 
+Step-by-step runbook for testnet (three agents, owner wallets, stake, services):
+[`docs/run-an-agent.md`](../../docs/run-an-agent.md).
+
 ```bash
 seer-agent init --name my-operator-1          # key, config.toml, policy.toml, registration.json
 ```
