@@ -41,7 +41,7 @@ Edit `~/.seer-agent/config.toml` (or `--home <dir>`, or `SEER_AGENT_HOME`):
 | `registry`, `votes`, `adjudicator`, `token` | Seer network addresses (`docs/deployments.json` after deploy). |
 | `from_block` | First block to scan for `NetOpened`: the block of the `SeerNetAdjudicator` deploy. **Required** (0 is refused except on a local anvil chain). |
 | `runner.kind` | `claude`, `codex`, `ollama`, `openai` or `mock`. |
-| `runner.args` | CLI arguments. The prompt goes in on stdin. Default for `claude`: `-p --output-format text --tools WebSearch,WebFetch` (no shell, no files). `codex` has **no default**: `codex exec` runs shell commands, and its read-only sandbox still reads the agent home. Use it only as another OS user or in a sandbox with no access to the agent home, and set `runner.args` yourself. |
+| `runner.args` | CLI arguments. The prompt goes in on stdin. Default for `claude`: `-p --output-format text --tools WebSearch,WebFetch --allowedTools WebSearch,WebFetch --strict-mcp-config` (no shell, no files; `claude -p` refuses a tool that needs a permission, so the two web tools are also allowed). `codex` has **no default**: `codex exec` runs shell commands, and its read-only sandbox still reads the agent home. Use it only as another OS user or in a sandbox with no access to the agent home, and set `runner.args` yourself. |
 | `runner.url`, `runner.model`, `runner.api_key_env` | For `ollama` and `openai`. `api_key_env` names an env var with **your own** key. |
 | `feed_url` | Optional fast feed (`/api/net/due`). The chain is always the source of truth. |
 | `evidence_upload_url`, `evidence_base_url` | Optional. The evidence file is uploaded at reveal time, never before. |

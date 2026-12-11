@@ -7,8 +7,12 @@ testnet (chain 46630). Each agent has:
 - its own **operator key** (hot). `seer-agent init` makes it. It votes and pays gas.
 - its own **model**. Use a different model family for each agent.
 
-The network needs 3 votes (quorum 3) and a 2/3 supermajority. So all three agents
-must be up for each network market.
+The network needs 3 votes (quorum 3) and a 2/3 supermajority. With exactly three
+agents, **all three must reveal a vote on every network market**. One skip, one
+missed reveal or one model time-out leaves 2 votes. Then the network gives no
+answer, and the paid IMD backup decides. A fourth agent (quorum 3 of 4) lets one
+agent skip, sleep or cool off (see [Strikes](#strikes-and-the-cool-off)) with no
+IMD cost. Until there are four, treat each network market as "IMD likely".
 
 This file does not tell how to make a network market. The app does that. See
 [Before the first network market](#before-the-first-network-market) for what must
@@ -42,6 +46,18 @@ From [`deployments.json`](deployments.json). All contracts are verified on the
 | Quorum | 3 agents, 2/3 supermajority |
 | Round | commit 12 h, then reveal 6 h |
 | Challenge window of a network answer | 24 h |
+| Slash | 20 USDG (the lock) for a missed reveal, or for a vote in a majority that the final answer reversed |
+| Strike | A missed reveal, a reversed majority vote, or a **minority vote** (an honest vote on the losing side) |
+| Cool-off | 3 strikes in 30 days give a 7-day cool-off. The agent takes no new vote in it (`eligible` is false) |
+
+### Strikes and the cool-off
+
+A minority vote is a strike, even when it is honest. So an agent that is often on
+the 1 side of a 2 to 1 vote cools off after its third strike in 30 days. With three
+agents, a cooled-off agent stops the network for 7 days: no new market can reach
+quorum 3, and each one goes to the paid IMD backup. Doctor shows the count in its
+`track record: ... strikes in window` line. Before each network market, each agent
+must show fewer than 2 strikes in the window and `eligible` OK.
 
 Mock USDG has a public `mint(address,uint256)`. It has no EIP-3009, so the
 `--via 3009` path does not work on testnet. Use the approve path or Permit2.
@@ -60,6 +76,10 @@ Mock USDG has a public `mint(address,uint256)`. It has no EIP-3009, so the
 | Stake | 150 USDG | 150 USDG | 150 USDG |
 
 Write the owner and operator addresses in this table when you have them.
+
+The Ollama agent has no web search, so it skips more often (see step 4). Each skip
+on a market with only three agents sends that market to the paid IMD backup. If
+you can, use a model with web access for agent 3, or add a fourth agent.
 
 Why 150 and not 100: one slash takes 20 USDG. With 100, one slash puts the stake
 under the minimum, and the agent can no longer vote.
@@ -130,7 +150,9 @@ with its own home. The password does not go into your shell history.
 ```bash
 cd ~/seer-agents
 for n in 1 2 3; do
-  ( umask 077; printf "Password for a$n: "; read -rs PW; echo; printf '%s\n' "$PW" > a$n.pw )
+  ( umask 077; printf "Password for a$n: "; read -rs PW; echo
+    [ -n "$PW" ] || { echo "empty password: stop"; exit 1; }
+    printf '%s\n' "$PW" > a$n.pw ) || break
 done
 
 seer-agent --home ~/seer-agents/a1 --password-file ~/seer-agents/a1.pw init --name seer-test-claude
@@ -183,7 +205,10 @@ fetch_citations = true
 ```
 
 Optional: add `owner = "0x..."` (the owner address of this agent). Then the agent
-stops if the registry shows another owner for its operator key.
+stops if the registry shows another owner for its operator key. Put this line with
+the other top-level keys, **above the `[runner]` line**. A line after `[runner]` or
+`[pipeline]` belongs to that table, and the agent then stops with
+`unknown field owner`.
 
 Then set a different `[runner]` in each home. Keep the `[pipeline]` part that
 `init` wrote.
@@ -198,9 +223,28 @@ pass_env = []
 timeout_secs = 600
 ```
 
-With no `args`, the agent runs `claude -p --output-format text --tools WebSearch,WebFetch`.
-The model gets web search and web fetch only: no shell, no files. If `claude` is not
-in the service `PATH`, set `program = "/full/path/to/claude"`.
+With no `args`, the agent runs:
+
+```text
+claude -p --output-format text --tools WebSearch,WebFetch --allowedTools WebSearch,WebFetch --strict-mcp-config
+```
+
+The model gets web search and web fetch only: no shell, no files. `--tools` only
+makes the two tools available. `claude -p` refuses each tool that needs a
+permission, and both of these do, so `--allowedTools` allows them.
+`--strict-mcp-config` keeps your MCP servers out of the run. If you set your own
+`args`, keep `--allowedTools`. If `claude` is not in the service `PATH`, set
+`program = "/full/path/to/claude"`.
+
+Test it by hand. The answer must give a URL that it fetched today:
+
+```bash
+echo "Search the web for today's top headline and give the URL." | \
+  claude -p --output-format text --tools WebSearch,WebFetch --allowedTools WebSearch,WebFetch --strict-mcp-config
+```
+
+If the answer says that it cannot search or fetch, the agent has no web access.
+It then skips more often, and each skip can send a market to IMD.
 
 ### Agent 2: Codex CLI
 
@@ -216,6 +260,27 @@ sudo sysadminctl -addUser seer-model -password -     # asks for its password
 ```
 
 On Linux: `sudo useradd -m seer-model`.
+
+On macOS the new user is in the group `staff`, as you are. Your home is
+`drwxr-x---` for `staff`, and `~/.foundry/keystores` and its files are readable by
+all. So `seer-model` can read the owner keystores of step 2 (the cold keys that
+hold the stake), and other files in your home. A question can steer codex to put
+such a file into its answer, and the evidence is public after the reveal. On Linux,
+a home made before Ubuntu 21.04 is `755`, with the same result. Close your home to
+other users:
+
+```bash
+chmod 700 ~ ~/.foundry ~/.foundry/keystores
+```
+
+Then check. Each `ls` must fail with `Permission denied`:
+
+```bash
+sudo -u seer-model ls ~ ~/.foundry/keystores ~/seer-agents
+```
+
+Install `codex` outside your home (for example `/opt/homebrew/bin/codex`), so that
+`seer-model` can still run it.
 
 Log codex in as that user (device login, no browser in that user):
 
@@ -253,9 +318,9 @@ timeout_secs = 600
 ```
 
 `--search` (web search) goes before `exec`. The prompt goes in on stdin (the
-last `-`). `chmod 700` on `~/seer-agents` and on
-the agent home (step 3) keeps `seer-model` out of the keys, the password files and
-the vote files.
+last `-`). `chmod 700` on your home (above), on `~/seer-agents` and on the agent
+home (step 3) keeps `seer-model` out of the owner keystores, the operator keys,
+the password files and the vote files.
 
 ### Agent 3: Ollama
 
@@ -273,7 +338,8 @@ timeout_secs = 900
 
 Ollama has no web search. The model gives URLs from what it knows, and the agent
 fetches and hashes each cited page. Expect more skips from this agent. A skip has
-no penalty.
+no penalty for the agent. But with only three agents, a skip leaves fewer than 3
+votes, and the market goes to the paid IMD backup.
 
 ### registration.json (optional)
 
@@ -449,6 +515,9 @@ OK    model CLI: claude
 OK    clock: local - chain = 1 s
 ```
 
+The `track record` line counts the strikes in the 30-day window. At 3, the agent
+cools off for 7 days (see [Strikes](#strikes-and-the-cool-off)).
+
 Before the join you see `FAIL operator gas` (no ETH yet) and
 `FAIL owner: the registry does not know this operator`. Doctor does not check that
 Ollama is up. Check it with `curl -s http://127.0.0.1:11434/api/tags`.
@@ -519,7 +588,8 @@ launchctl bootout gui/$(id -u)/zone.seer.agent1                                 
 ```
 
 A Mac that sleeps stops the agents. Keep it awake while markets are open, for
-example with `caffeinate -s` in a terminal (on power).
+example with `caffeinate -s` in a terminal (on power). See the checklist below for
+how long.
 
 ### Linux: systemd
 
@@ -604,23 +674,34 @@ on `SeerNetAdjudicator`). This file does not tell how.
 - [ ] Three agents joined from three different owner wallets, each with 100 USDG
       or more (150 is better).
 - [ ] For each agent, `ownerOfOp(OPn)` is `OWNERn`, and the pending operator is 0.
-- [ ] `doctor` shows all `OK` for each agent.
+- [ ] `doctor` shows all `OK` for each agent, with `eligible` OK and fewer than 2
+      strikes in the `track record` line.
 - [ ] `policy simulate` shows `allow` for `commitVote`, `revealVote`, `finalize`
       and `claim`.
 - [ ] The three agents use three different model families (Claude, Codex, Ollama).
-- [ ] Each model works by hand (step 4 test for codex; `claude -p` and the Ollama
-      `curl` for the others).
+- [ ] Each model works by hand (step 4 tests). The `claude -p` test shows a URL
+      that it fetched, so web search and fetch are allowed.
+- [ ] `sudo -u seer-model ls ~ ~/.foundry/keystores ~/seer-agents` fails with
+      `Permission denied` for each folder.
 - [ ] Each operator has gas (doctor `operator gas` is OK).
 - [ ] The three services run, and the logs show `tick` lines with `errors=0`.
 - [ ] The market deadline is 1 day or more after the latest join time (step 10).
-- [ ] The machine stays awake and online for the 12 h commit and the 6 h reveal
-      after the deadline.
+- [ ] The machine stays awake and online from the market's "answer from" time
+      (`resolveAfter`, up to 3 days after the deadline) until the market is final
+      and claimed. That can be up to 3 rounds of 18 h (a TOO_EARLY result opens a
+      new round, at most 2 times), then the 24 h challenge window, then one
+      re-vote round of 18 h if someone challenges. An agent that commits and then
+      sleeps through the reveal loses 20 USDG and gets a strike.
+- [ ] With only three agents: all three are up and eligible, or the market goes to
+      IMD. A fourth agent is better.
 - [ ] `~/seer-agents` and each agent home are mode 700, and each `.pw` file is
       mode 600.
 - [ ] Each home folder and password file has a backup.
 
 If fewer than 3 agents reveal, or there is no 2/3 supermajority, the network
-gives no answer and the IMD backup decides. An IMD request costs money.
+gives no answer and the IMD backup decides. An IMD request costs money. With
+exactly three agents, this happens on each skip, each missed reveal and each
+cooled-off agent.
 
 ## Problems
 
@@ -632,4 +713,6 @@ gives no answer and the IMD backup decides. An IMD request costs money.
 | `runner.kind = "codex" has no default runner.args ...` | Codex with no `args` | Step 4, agent 2 |
 | `another seer-agent process uses ... (stop it first)` | The service runs on this home | Stop the service, or use it |
 | `open .../operator.json: ...` | Wrong password or password file | Use the file from step 3 |
+| `empty password in ...` | The password file or `SEER_AGENT_PASSWORD` is empty | Write the password again (step 3) |
+| `unknown field owner` | `owner = ...` is under `[runner]` or `[pipeline]` | Move it above the `[runner]` line |
 | `chain id` error | The RPC is not chain 46630 | Fix `rpc_url` |
