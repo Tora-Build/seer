@@ -1,0 +1,773 @@
+// SPDX-License-Identifier: MIT
+pragma solidity ^0.8.33;
+
+import {NetBase} from "test/net/NetBase.sol";
+import {IAdjudicator} from "src/interfaces/IAdjudicator.sol";
+import {SeerIMDAdjudicatorV4} from "src/adjudicators/SeerIMDAdjudicatorV4.sol";
+import {ISeerNet} from "src/net/ISeerNet.sol";
+import {SeerNetAdjudicator} from "src/net/SeerNetAdjudicator.sol";
+import {SeerNetReputation} from "src/net/SeerNetReputation.sol";
+import {IReputationRegistry} from "src/net/IReputationRegistry.sol";
+
+/// @notice Records seerChallenged and seerResolved calls.
+contract RecordingCallback {
+    uint256 public challenged;
+    uint256 public resolved;
+    address public lastChallenger;
+    uint8 public lastOutcome;
+    bytes32 public lastRoot;
+
+    function seerChallenged(address, address challenger) external {
+        ++challenged;
+        lastChallenger = challenger;
+    }
+
+    function seerResolved(address, uint8 outcome, bytes32 root) external {
+        ++resolved;
+        lastOutcome = outcome;
+        lastRoot = root;
+    }
+}
+
+/// @notice Reverts, or burns all the gas it gets.
+contract BadCallback {
+    bool public burn;
+
+    constructor(bool burn_) {
+        burn = burn_;
+    }
+
+    fallback() external {
+        if (burn) {
+            while (true) {}
+        }
+        revert("no");
+    }
+}
+
+/// @notice ERC-8004 ReputationRegistry stand-in with the real giveFeedback ABI.
+contract MockReputation is IReputationRegistry {
+    struct Call {
+        uint256 agentId;
+        int128 value;
+        string tag1;
+        string tag2;
+        address from;
+    }
+
+    Call[] public calls;
+    mapping(uint256 => bool) public refuse;
+
+    function setRefuse(uint256 id) external {
+        refuse[id] = true;
+    }
+
+    function giveFeedback(
+        uint256 agentId,
+        int128 value,
+        uint8 valueDecimals,
+        string calldata tag1,
+        string calldata tag2,
+        string calldata,
+        string calldata,
+        bytes32
+    ) external {
+        require(!refuse[agentId], "Self-feedback not allowed");
+        require(valueDecimals == 0, "decimals");
+        calls.push(Call(agentId, value, tag1, tag2, msg.sender));
+    }
+
+    function count() external view returns (uint256) {
+        return calls.length;
+    }
+}
+
+/// @notice net-4: bonded challenge, one re-vote, IMD override with a flag and a
+///         safety period, payouts after a reversal, callbacks, reputation writes.
+contract SeerNetChallengeTest is NetBase {
+    address internal constant CHAL = address(0xC4A1);
+    uint96 internal constant BOND = BOUNTY / 10; // 3 USDG
+
+    function setUp() public override {
+        super.setUp();
+        _mint(CHAL, 100e6);
+        vm.prank(CHAL);
+        usdg.approve(address(votes), type(uint256).max);
+    }
+
+    function _outs6(uint8 a, uint8 b, uint8 c, uint8 d, uint8 e, uint8 f)
+        internal
+        pure
+        returns (uint8[] memory o)
+    {
+        o = new uint8[](6);
+        (o[0], o[1], o[2], o[3], o[4], o[5]) = (a, b, c, d, e, f);
+    }
+
+    function _challenge() internal {
+        vm.prank(CHAL);
+        votes.challenge(m, EV, "ipfs://why");
+    }
+
+    /// Network answer YES from agents 0..2 (agent 3 votes NO).
+    function _yesAnswer() internal {
+        _open(BOUNTY);
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        assertEq(_state(), uint8(ISeerNet.NetState.ATTESTED));
+    }
+
+    function _claimAll() internal {
+        for (uint256 i; i < 6; ++i) {
+            if (votes.voteOf(m, agents[i]).flags & votes.F_LOCKED() != 0) {
+                votes.claim(m, agents[i]);
+            }
+        }
+    }
+
+    function _owed() internal view returns (uint256) {
+        ISeerNet.NetMarket memory n = votes.netMarket(m);
+        return n.collected - n.paid + n.reward - n.rewardPaid + n.bond;
+    }
+
+    // ─── constructor ───────────────────────────────────────────────
+
+    function test_constructor_rules() public {
+        vm.expectRevert(SeerIMDAdjudicatorV4.InvalidPolicy.selector);
+        new SeerNetAdjudicator(address(this), VETO, GUARD, FEES, vm.addr(PK), 86400, 0, reg);
+        // The IMD veto window is the override's safety period: at least 1 hour.
+        vm.expectRevert(SeerIMDAdjudicatorV4.InvalidPolicy.selector);
+        new SeerNetAdjudicator(address(this), 3599, GUARD, FEES, vm.addr(PK), 86400, NET_VETO, reg);
+        SeerNetAdjudicator short =
+            new SeerNetAdjudicator(address(this), VETO, GUARD, FEES, vm.addr(PK), 86400, 2 hours, reg);
+        assertEq(short.NET_VETO(), 2 hours);
+        assertEq(adj.SAFETY_PERIOD(), 1 hours);
+    }
+
+    // ─── bond ──────────────────────────────────────────────────────
+
+    function test_bond_scalesWithBountyInBounds() public {
+        _mint(CREATOR, 1_000e6);
+        _open(0);
+        assertEq(votes.bondOf(m), LOCK / 20); // floor: 1 USDG
+        address m2 = _market();
+        vm.prank(CREATOR);
+        votes.openNet(m2, _cfg(0, 1_000e6), 0, "");
+        assertEq(votes.bondOf(m2), LOCK / 2); // cap: 10 USDG, below the lock
+        address m3 = _market();
+        vm.prank(CREATOR);
+        votes.openNet(m3, _cfg(0, BOUNTY), 0, "");
+        assertEq(votes.bondOf(m3), BOND);
+    }
+
+    // ─── challenge rules ───────────────────────────────────────────
+
+    function test_challenge_extendsWindowAndStartsRevote() public {
+        _yesAnswer();
+        uint256 t = block.timestamp;
+        vm.expectEmit(address(votes));
+        emit ISeerNet.Challenged(m, CHAL, BOND, 1);
+        _challenge();
+        assertEq(usdg.balanceOf(CHAL), 100e6 - BOND);
+        assertEq(adj.getMarketState(m).vetoEndsAt, t + COMMIT + REVEAL + NET_VETO);
+        ISeerNet.NetMarket memory n = votes.netMarket(m);
+        assertEq(n.round, 1);
+        assertEq(n.roundStart, t);
+        assertEq(n.revote, 1);
+        assertEq(n.reOutcome, YES);
+        // Settle waits for the longer window.
+        vm.warp(t + NET_VETO);
+        assertFalse(adj.canSettle(m));
+        vm.expectRevert(IAdjudicator.VetoWindowActive.selector);
+        adj.settle(m);
+        // IMD commits stay open in the whole window.
+        assertTrue(adj.mayCommit(m, STRANGER));
+    }
+
+    function test_challenge_oncePerMarket() public {
+        _yesAnswer();
+        _challenge();
+        vm.prank(STRANGER);
+        vm.expectRevert(ISeerNet.AlreadyChallenged.selector);
+        votes.challenge(m, EV, "");
+    }
+
+    function test_challenge_needsLiveAnswerInWindow() public {
+        _open(BOUNTY);
+        vm.expectRevert(ISeerNet.NotChallengeable.selector);
+        _challenge(); // no answer yet
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        vm.warp(block.timestamp + NET_VETO);
+        vm.expectRevert(ISeerNet.NotChallengeable.selector);
+        _challenge(); // window closed
+    }
+
+    function test_challenge_refusedAfterImdReplaced() public {
+        _yesAnswer();
+        _imd(STRANGER, "c-1", 1);
+        vm.expectRevert(ISeerNet.NotChallengeable.selector);
+        _challenge();
+    }
+
+    function test_challenge_onlyThroughVotes() public {
+        _yesAnswer();
+        vm.expectRevert(ISeerNet.NotNetVotes.selector);
+        adj.challengeNet(m, 1);
+        vm.expectRevert(ISeerNet.NotNetVotes.selector);
+        adj.reviseNet(m, 0, bytes32(0));
+    }
+
+    /// The latest challenge still leaves the re-vote, one more window and the
+    /// settle margin before the market's timeout.
+    function test_challenge_lastMomentFitsTimeline() public {
+        _yesAnswer();
+        vm.warp(adj.getMarketState(m).vetoEndsAt - 1);
+        _challenge();
+        uint256 end = adj.getMarketState(m).vetoEndsAt;
+        assertLe(end + adj.SETTLE_MARGIN(), uint256(DEADLINE) + BUF);
+        // An IMD answer relayed late in the window still settles before the timeout.
+        vm.warp(end - 1 hours);
+        _imd(STRANGER, "late", 0);
+        assertLe(adj.getMarketState(m).vetoEndsAt + adj.SETTLE_MARGIN(), uint256(DEADLINE) + BUF);
+    }
+
+    // ─── re-vote ───────────────────────────────────────────────────
+
+    /// The re-vote upholds the answer: the challenger loses the bond to the winners.
+    function test_revote_upholds_bondToWinners() public {
+        _yesAnswer();
+        _challenge();
+        _round(_outs(YES, YES, YES));
+        vm.expectEmit(address(votes));
+        emit ISeerNet.NetRevoted(m, 1, YES, false, 3);
+        votes.finalize(m);
+        _settle();
+        assertEq(adj.getMarketState(m).outcome, 1);
+        _claimAll();
+        for (uint256 i; i < 3; ++i) {
+            assertEq(usdg.balanceOf(agents[i]), (BOUNTY + BOND) / 3);
+            assertEq(_free(agents[i]), MIN);
+        }
+        vm.expectRevert(ISeerNet.NotRewarded.selector);
+        votes.claimReward(m, "x");
+        assertEq(usdg.balanceOf(CHAL), 100e6 - BOND);
+        assertEq(usdg.balanceOf(address(votes)), _owed());
+    }
+
+    /// The re-vote reverses the answer (YES -> NO). The old majority that did not
+    /// change is slashed; half goes to the challenger, half to the new winners.
+    function test_revote_reverses_slashesOldMajority() public {
+        _open(BOUNTY);
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        uint256 t = block.timestamp;
+        _challenge();
+        _round(_outs6(0, 0, 0, NO, NO, NO));
+        uint256 end = adj.getMarketState(m).vetoEndsAt;
+        vm.expectEmit(address(votes));
+        emit ISeerNet.NetRevoted(m, 1, NO, true, 3);
+        votes.finalize(m);
+        IAdjudicator.MarketState memory st = adj.getMarketState(m);
+        assertEq(st.outcome, 0); // market NO
+        assertEq(st.vetoEndsAt, end); // same end: IMD may still replace it
+        assertEq(end, t + COMMIT + REVEAL + NET_VETO);
+        (uint8 s, uint8 o,) = adj.netAnswerOf(m);
+        assertEq(s, 1);
+        assertEq(o, 0);
+        assertEq(votes.netMarket(m).reOutcome, NO);
+        _settle();
+
+        for (uint256 i; i < 3; ++i) {
+            (, uint8 r) = votes.resultOf(m, agents[i]);
+            assertEq(r, votes.C_REVERSED());
+        }
+        _claimAll();
+        for (uint256 i; i < 3; ++i) {
+            assertEq(usdg.balanceOf(agents[i]), 0);
+            assertEq(_free(agents[i]), MIN - LOCK);
+            assertEq(reg.strikesInWindow(agents[i]), 1);
+        }
+        // collected = bounty + 3 half-locks = 60; three NO winners.
+        for (uint256 i = 3; i < 6; ++i) {
+            assertEq(usdg.balanceOf(agents[i]), (BOUNTY + 3 * LOCK / 2) / 3);
+        }
+        // Challenger (no IMD answer): three half-locks, and the bond back.
+        votes.claimReward(m, bytes32(0));
+        assertEq(usdg.balanceOf(CHAL), 100e6 - BOND + 3 * LOCK / 2);
+        votes.claimBond(m);
+        assertEq(usdg.balanceOf(CHAL), 100e6 + 3 * LOCK / 2);
+        assertEq(usdg.balanceOf(address(votes)), _owed());
+        assertEq(_owed(), 0);
+    }
+
+    /// No agreement in the re-vote: the answer stands, and IMD is the last step. An
+    /// IMD answer in the window overturns it: both majorities' votes for YES slash.
+    function test_revote_noAgreement_thenImdOverride() public {
+        _yesAnswer();
+        _challenge();
+        _round(_outs(YES, 0, 0)); // one reveal: below quorum
+        vm.expectEmit(address(votes));
+        emit ISeerNet.NetRevoted(m, 1, 0, false, 1);
+        votes.finalize(m);
+        assertEq(adj.getMarketState(m).outcome, 1);
+        // IMD overrides with NO in the extended window.
+        _imd(STRANGER, "c-1", 0);
+        (, , bool over) = adj.netAnswerOf(m);
+        assertTrue(over);
+        _settle();
+        _claimAll();
+        for (uint256 i; i < 3; ++i) assertEq(_free(agents[i]), MIN - LOCK);
+        // No winner: the creator reclaims the money of the market (bounty + halves).
+        votes.reclaimBounty(m);
+        // IMD settled the market: STRANGER, who paid IMD, gets the three half-locks.
+        // The challenger was right (F != YES): it gets only its bond back.
+        votes.claimReward(m, "c-1");
+        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK / 2);
+        vm.expectEmit(address(votes));
+        emit ISeerNet.RewardClaimed(m, CHAL, BOND);
+        votes.claimBond(m);
+        assertEq(usdg.balanceOf(CHAL), 100e6);
+        vm.expectRevert(ISeerNet.NothingToClaim.selector);
+        votes.claimBond(m);
+        assertEq(usdg.balanceOf(address(votes)), 0);
+    }
+
+    /// A voter who commits in the re-vote and does not reveal is slashed.
+    function test_revote_missedRevealSlashed() public {
+        _yesAnswer();
+        _challenge();
+        uint64 start = votes.netMarket(m).roundStart;
+        _commit(agents[0], YES);
+        vm.warp(start + COMMIT + REVEAL);
+        votes.finalize(m);
+        _settle();
+        _claimAll();
+        assertEq(_free(agents[0]), MIN - LOCK);
+        assertEq(reg.strikesInWindow(agents[0]), 1);
+        // Two winners share bounty + slashed lock + lost bond.
+        uint256 each = (BOUNTY + LOCK + BOND) / 2;
+        assertEq(usdg.balanceOf(agents[1]), each);
+        assertEq(usdg.balanceOf(agents[2]), each);
+    }
+
+    /// An agent of the attested majority switches in the re-vote. Its attested vote
+    /// still counts: it is slashed and is not a winner. Only agents outside the
+    /// majority win.
+    function test_revote_switchDoesNotUndoAttestedVote() public {
+        _open(BOUNTY);
+        _round(_outs5(YES, YES, YES, NO, 0));
+        votes.finalize(m);
+        _challenge();
+        // Agents 0, 1 switch to NO; with agents 3 and 4 that is 4 of 4.
+        _round(_outs5(NO, NO, 0, NO, NO));
+        votes.finalize(m);
+        assertEq(adj.getMarketState(m).outcome, 0);
+        _settle();
+        ISeerNet.NetMarket memory n = votes.netMarket(m);
+        assertEq(n.last[NO], 4);
+        assertEq(n.last[YES], 1);
+        for (uint256 i; i < 3; ++i) {
+            (, uint8 r) = votes.resultOf(m, agents[i]);
+            assertEq(r, votes.C_REVERSED());
+        }
+        _claimAll();
+        assertEq(votes.netMarket(m).last[NO], 2); // the switchers left the count
+        for (uint256 i; i < 3; ++i) {
+            assertEq(_free(agents[i]), MIN - LOCK);
+            assertEq(usdg.balanceOf(agents[i]), 0);
+        }
+        // collected = bounty + 3 half-locks; agents 3, 4 share it.
+        assertEq(usdg.balanceOf(agents[3]), (BOUNTY + 3 * LOCK / 2) / 2);
+        assertEq(usdg.balanceOf(agents[4]), (BOUNTY + 3 * LOCK / 2) / 2);
+        votes.claimReward(m, bytes32(0));
+        votes.claimBond(m);
+        assertEq(_owed(), 0);
+        assertEq(usdg.balanceOf(address(votes)), 0);
+    }
+
+    /// The re-vote cannot change an answer that IMD already replaced. Claims wait
+    /// for the re-vote's reveal phase, so a re-vote voter is never called "missed"
+    /// early, and no new commit is taken on a settled market.
+    function test_revote_imdFirst_claimsWaitForReveal() public {
+        _yesAnswer();
+        _challenge();
+        uint64 start = votes.netMarket(m).roundStart;
+        _commit(agents[3], NO);
+        _imd(STRANGER, "c-1", 0); // IMD NO, veto window 1 hour
+        _settle();
+        vm.expectRevert(ISeerNet.WrongPhase.selector);
+        votes.commitVote(m, keccak256("late"));
+        vm.expectRevert(ISeerNet.NotFinal.selector);
+        votes.claim(m, agents[3]);
+        vm.warp(start + COMMIT);
+        _reveal(agents[3], NO);
+        vm.warp(start + COMMIT + REVEAL);
+        votes.finalize(m); // no effect: the answer is not live
+        assertEq(votes.netMarket(m).revote, 2);
+        votes.claim(m, agents[3]);
+        _claimAll();
+        votes.claim(m, agents[3]);
+        // collected = bounty + 3 half-locks; agent 3 is the only winner.
+        assertEq(usdg.balanceOf(agents[3]), BOUNTY + 3 * LOCK / 2);
+    }
+
+    // ─── IMD override flag and safety period ───────────────────────
+
+    function test_override_flaggedThenAppliedAfterSafetyPeriod() public {
+        _yesAnswer();
+        vm.prank(STRANGER);
+        adj.commitRequest(m, "c-1");
+        uint64 at = uint64(block.timestamp) + 60;
+        vm.warp(block.timestamp + 300);
+        bytes memory proof = _proof("c-1", 0, at);
+        vm.expectEmit(address(adj));
+        emit ISeerNet.OverrideFlagged(m, 1, 0, uint64(block.timestamp) + VETO);
+        adj.relayCommitted(m, proof);
+        // Not applied yet: the market settles only after the safety period.
+        assertFalse(adj.canSettle(m));
+        vm.warp(block.timestamp + VETO - 1);
+        assertFalse(adj.canSettle(m));
+        vm.warp(block.timestamp + 1);
+        assertTrue(adj.canSettle(m));
+        adj.settle(m);
+        assertEq(lens.resultFor(m), bytes32(0)); // NO
+    }
+
+    /// The guardian may stop a flagged override in its safety period.
+    function test_override_guardianStopsItInSafetyPeriod() public {
+        _yesAnswer();
+        _imd(STRANGER, "c-1", 0);
+        vm.prank(GUARD);
+        adj.dispute(m);
+        assertEq(adj.getMarketState(m).phase, 5); // final veto of an IMD answer
+    }
+
+    /// The reward goes to the IMD committer of the final answer when nobody
+    /// challenged; a wrong request id is refused.
+    function test_reward_toImdCommitterChecked() public {
+        _yesAnswer();
+        _imd(STRANGER, "c-1", 0);
+        _settle();
+        _claimAll();
+        vm.expectRevert(ISeerNet.NotRewarded.selector);
+        votes.claimReward(m, "c-2");
+        votes.claimReward(m, "c-1");
+        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK / 2);
+        vm.expectRevert(ISeerNet.NothingToClaim.selector);
+        votes.claimReward(m, "c-1");
+    }
+
+    /// The claim applies the slash itself: claiming first cannot dodge it.
+    function test_claim_cannotDodgeSlash() public {
+        _yesAnswer();
+        _imd(STRANGER, "c-1", 0);
+        _settle();
+        vm.prank(agents[0]);
+        votes.claim(m, agents[0]);
+        assertEq(_free(agents[0]), MIN - LOCK);
+        vm.expectRevert(ISeerNet.NothingToClaim.selector);
+        votes.claim(m, agents[0]);
+    }
+
+    /// A guardian veto of the network answer is not a reversal: no slash.
+    function test_guardianVeto_noSlash() public {
+        _yesAnswer();
+        vm.prank(GUARD);
+        adj.dispute(m);
+        _imd(STRANGER, "c-1", 0);
+        _settle();
+        _claimAll();
+        for (uint256 i; i < 3; ++i) {
+            assertEq(_free(agents[i]), MIN);
+            assertEq(reg.strikesInWindow(agents[i]), 1); // wrong vote: a strike only
+        }
+    }
+
+    /// A majority that challenges its own answer and gets it upheld loses the bond.
+    function test_selfChallenge_losesBond() public {
+        _yesAnswer();
+        _mint(agents[0], 10e6);
+        vm.startPrank(agents[0]);
+        usdg.approve(address(votes), type(uint256).max);
+        votes.challenge(m, EV, "");
+        vm.stopPrank();
+        _settle(); // nobody re-votes; the answer stands
+        _claimAll();
+        // Agent 0 paid BOND and gets back a third of (bounty + bond).
+        uint256 got = usdg.balanceOf(agents[0]);
+        assertEq(got, 10e6 - BOND + (BOUNTY + BOND) / 3);
+        assertLt(got, 10e6 + BOUNTY / 3); // worse than no challenge
+    }
+
+    // ─── review fixes ──────────────────────────────────────────────
+
+    /// A cartel that holds the quorum attests a wrong YES. A stranger commits an IMD
+    /// request. The cartel challenges its own answer (which also blocks honest
+    /// challengers) and then switches to NO in the re-vote. It is still slashed,
+    /// the stranger who paid IMD gets the reward, and the cartel gets only its bond.
+    function test_selfChallengeAndSwitch_cartelStillSlashed() public {
+        _yesAnswer();
+        vm.prank(STRANGER);
+        adj.commitRequest(m, "c-1");
+        _mint(agents[0], 10e6);
+        vm.startPrank(agents[0]);
+        usdg.approve(address(votes), type(uint256).max);
+        votes.challenge(m, EV, "");
+        vm.stopPrank();
+        vm.prank(CHAL);
+        vm.expectRevert(ISeerNet.AlreadyChallenged.selector);
+        votes.challenge(m, EV, "");
+        uint64 at = uint64(block.timestamp) + 60;
+        vm.warp(block.timestamp + 300);
+        adj.relayCommitted(m, _proof("c-1", 0, at)); // IMD: NO
+        _round(_outs(NO, NO, NO)); // the cartel switches
+        votes.finalize(m);
+        _settle();
+        for (uint256 i; i < 3; ++i) {
+            (, uint8 r) = votes.resultOf(m, agents[i]);
+            assertEq(r, votes.C_REVERSED());
+        }
+        _claimAll();
+        for (uint256 i; i < 3; ++i) {
+            assertEq(_free(agents[i]), MIN - LOCK);
+            assertEq(reg.strikesInWindow(agents[i]), 1);
+        }
+        // The cartel's challenger cannot take the reward; the IMD payer can.
+        votes.claimReward(m, "c-1");
+        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK / 2);
+        votes.claimBond(m);
+        // Agent 0 ends with its 10 USDG (bond back), and lost its lock.
+        assertEq(usdg.balanceOf(agents[0]), 10e6);
+        // No winner: the creator reclaims bounty + three half-locks.
+        votes.reclaimBounty(m);
+        assertEq(usdg.balanceOf(address(votes)), 0);
+    }
+
+    /// A majority agent that repeats the attested answer in a reversing re-vote is
+    /// slashed like the silent ones.
+    function test_revote_reaffirmDoesNotDodgeSlash() public {
+        _yesAnswer();
+        _challenge();
+        _round(_outs6(YES, 0, 0, NO, NO, NO)); // 3 of 4: NO
+        votes.finalize(m);
+        assertEq(adj.getMarketState(m).outcome, 0);
+        _settle();
+        for (uint256 i; i < 3; ++i) {
+            (, uint8 r) = votes.resultOf(m, agents[i]);
+            assertEq(r, votes.C_REVERSED());
+        }
+        _claimAll();
+        for (uint256 i; i < 3; ++i) assertEq(_free(agents[i]), MIN - LOCK);
+        assertEq(usdg.balanceOf(address(votes)), _owed());
+    }
+
+    /// A re-vote finalized late still gives the new answer a full NET_VETO window:
+    /// the guardian can veto it and settle waits.
+    function test_lateRevoteFinalize_keepsNetVetoWindow() public {
+        _yesAnswer();
+        _challenge();
+        _round(_outs6(0, 0, 0, NO, NO, NO));
+        uint256 end = adj.getMarketState(m).vetoEndsAt;
+        vm.warp(end - 1);
+        votes.finalize(m);
+        IAdjudicator.MarketState memory st = adj.getMarketState(m);
+        assertEq(st.outcome, 0); // reversed to NO
+        assertEq(st.vetoEndsAt, block.timestamp + NET_VETO);
+        vm.warp(end + 1);
+        assertFalse(adj.canSettle(m));
+        vm.expectRevert(IAdjudicator.VetoWindowActive.selector);
+        adj.settle(m);
+        // IMD may still commit, and the guardian may still veto the new answer.
+        assertTrue(adj.mayCommit(m, STRANGER));
+        vm.prank(GUARD);
+        adj.disputeAnswer(m, st.dataHash);
+        assertEq(adj.getPhase(m), 1); // back to ACTIVE: the IMD path goes on
+    }
+
+    /// When a new NET_VETO window no longer fits before the limit, a late re-vote
+    /// cannot reverse the answer: it stands.
+    function test_lateRevoteFinalize_pastLimitAnswerStands() public {
+        uint64 ra = DEADLINE + 3 days;
+        vm.prank(CREATOR);
+        votes.openNet(m, _cfg(ra, BOUNTY), 0, "");
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        // The latest challenge that still fits.
+        vm.warp(uint256(DEADLINE) + BUF - (COMMIT + REVEAL) - NET_VETO - adj.SETTLE_MARGIN() - 1);
+        _challenge();
+        _round(_outs6(0, 0, 0, NO, NO, NO));
+        uint256 end = adj.getMarketState(m).vetoEndsAt;
+        vm.warp(end - 1);
+        assertGe(block.timestamp, adj.netLimit(m));
+        vm.expectEmit(address(votes));
+        emit ISeerNet.NetRevoted(m, 1, NO, false, 3);
+        votes.finalize(m);
+        assertEq(adj.getMarketState(m).outcome, 1); // YES stands
+        assertEq(adj.getMarketState(m).vetoEndsAt, end);
+        _settle();
+        assertLt(block.timestamp, uint256(DEADLINE) + BUF);
+    }
+
+    /// Challenge, then nobody settles: the market times out. The bond goes back to
+    /// the challenger (BondSettled right = true). No slash, so no reward.
+    function test_bond_backToChallengerOnTimeout() public {
+        _yesAnswer();
+        _challenge();
+        vm.prank(GUARD);
+        adj.dispute(m); // back to ACTIVE; nobody answers after that
+        vm.warp(uint256(DEADLINE) + BUF);
+        NetMockMarketLike(m).invalidate();
+        vm.expectEmit(address(votes));
+        emit ISeerNet.BondSettled(m, CHAL, true);
+        votes.claimBond(m);
+        assertEq(usdg.balanceOf(CHAL), 100e6);
+        vm.expectRevert(ISeerNet.NothingToClaim.selector); // no slash, no reward
+        votes.claimReward(m, bytes32(0));
+        _claimAll();
+        for (uint256 i; i < 3; ++i) assertEq(_free(agents[i]), MIN); // no slash
+        votes.reclaimBounty(m);
+        assertEq(usdg.balanceOf(address(votes)), 0);
+    }
+
+    /// votersAt copies only a slice; reputation reads only that slice.
+    function test_votersAt_slices() public {
+        _yesAnswer();
+        (address[] memory a, uint256 total) = votes.votersAt(m, 1, 5);
+        assertEq(total, 3);
+        assertEq(a.length, 2);
+        assertEq(a[0], agents[1]);
+        (a, total) = votes.votersAt(m, 7, 2);
+        assertEq(a.length, 0);
+        assertEq(total, 3);
+    }
+
+    // ─── callbacks ─────────────────────────────────────────────────
+
+    function test_callback_challengedAndResolved() public {
+        RecordingCallback cb = new RecordingCallback();
+        _open(BOUNTY);
+        vm.prank(STRANGER);
+        vm.expectRevert(ISeerNet.NotCreator.selector);
+        votes.setCallback(m, address(cb));
+        vm.prank(CREATOR);
+        votes.setCallback(m, address(cb));
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        _challenge();
+        assertEq(cb.challenged(), 1);
+        assertEq(cb.lastChallenger(), CHAL);
+        vm.expectRevert(ISeerNet.NotFinal.selector);
+        votes.notifyResolved(m);
+        _settle();
+        votes.notifyResolved(m);
+        assertEq(cb.resolved(), 1);
+        assertEq(cb.lastOutcome(), YES);
+        assertEq(cb.lastRoot(), adj.getMarketState(m).dataHash);
+        vm.expectRevert(ISeerNet.NothingToClaim.selector);
+        votes.notifyResolved(m);
+    }
+
+    function test_callback_failureNeverBlocks() public {
+        BadCallback bad = new BadCallback(false);
+        BadCallback burner = new BadCallback(true);
+        _open(BOUNTY);
+        vm.prank(CREATOR);
+        votes.setCallback(m, address(bad));
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        vm.expectEmit(address(votes));
+        emit ISeerNet.CallbackFailed(m, address(bad));
+        _challenge();
+        vm.prank(CREATOR);
+        votes.setCallback(m, address(burner));
+        _settle();
+        uint256 g = gasleft();
+        vm.expectEmit(address(votes));
+        emit ISeerNet.CallbackFailed(m, address(burner));
+        votes.notifyResolved(m);
+        assertLt(g - gasleft(), votes.CALLBACK_GAS() + 100_000); // the cap holds
+        _claimAll(); // claims run
+    }
+
+    // ─── reputation ────────────────────────────────────────────────
+
+    function _withIds() internal {
+        for (uint256 i; i < 6; ++i) {
+            if (i == 3) continue; // agent 3 has no ERC-8004 id
+            vm.prank(agents[i]);
+            reg.setAgentId(100 + i);
+        }
+    }
+
+    function test_reputation_valuesAndOnce() public {
+        MockReputation rr = new MockReputation();
+        SeerNetReputation rep = new SeerNetReputation(votes, rr);
+        _withIds();
+        rr.setRefuse(102); // agent 2's owner blocked Seer's writes
+        _open(BOUNTY);
+        // YES x4, NO, INVALID: 4 of 6 is a 2/3 supermajority.
+        _round(_outs6(YES, YES, YES, YES, NO, INVALID));
+        votes.finalize(m);
+        vm.expectRevert(ISeerNet.NotFinal.selector);
+        rep.publishReputation(m, 0, 6);
+        _imd(STRANGER, "c-1", 0); // IMD says NO
+        _settle();
+
+        vm.expectEmit(address(rep));
+        emit ISeerNet.ReputationSkipped(m, agents[2], 102);
+        assertEq(rep.publishReputation(m, 0, 100), 6);
+        // agents 0, 1: reversed majority (-100); agent 2 skipped; agent 3 no id;
+        // agent 4 NO (100); agent 5 INVALID, an honest minority (0).
+        assertEq(rr.count(), 4);
+        (uint256 id, int128 v, string memory t1, string memory t2, address from) = rr.calls(0);
+        assertEq(id, 100);
+        assertEq(v, -100);
+        assertEq(t1, "seerResolve");
+        assertEq(t2, "NO");
+        assertEq(from, address(rep));
+        (id, v,,,) = rr.calls(2);
+        assertEq(id, 104);
+        assertEq(v, 100);
+        (id, v,,,) = rr.calls(3);
+        assertEq(id, 105);
+        assertEq(v, 0);
+        // One write per (market, agent).
+        rep.publishReputation(m, 0, 6);
+        assertEq(rr.count(), 4);
+        assertTrue(rep.published(m, 5));
+        // Claims never touch the reputation registry and still work.
+        _claimAll();
+    }
+
+    function test_reputation_inPartsAndLowGasStops() public {
+        MockReputation rr = new MockReputation();
+        SeerNetReputation rep = new SeerNetReputation(votes, rr);
+        _withIds();
+        _yesAnswer();
+        _settle();
+        // Too little gas for one write: it stops at once and marks nothing.
+        assertEq(rep.publishReputation{gas: 200_000}(m, 0, 3), 0);
+        assertFalse(rep.published(m, 0));
+        assertEq(rep.publishReputation(m, 0, 2), 2);
+        assertEq(rr.count(), 2);
+        assertEq(rep.publishReputation(m, 2, 2), 3);
+        assertEq(rr.count(), 3);
+    }
+
+    function test_reputation_timeoutWritesNothing() public {
+        MockReputation rr = new MockReputation();
+        SeerNetReputation rep = new SeerNetReputation(votes, rr);
+        _yesAnswer();
+        vm.prank(GUARD);
+        adj.dispute(m);
+        vm.warp(DEADLINE + BUF);
+        NetMockMarketLike(m).invalidate();
+        vm.expectRevert(ISeerNet.NotFinal.selector);
+        rep.publishReputation(m, 0, 3);
+    }
+}
+
+interface NetMockMarketLike {
+    function invalidate() external;
+}
