@@ -14,7 +14,9 @@ The Sooth node (market factory, markets, AMM, order book, fee vaults) is not in 
 | `src/adjudicators/SeerIMDAdjudicator.sol`, `TwoSidesIMDAdjudicator.sol`, `KolIMDAdjudicator.sol` | Earlier versions. They still serve the markets made with them |
 | `src/adjudicators/IMDAttestation.sol`, `IMDSemanticBinding.sol`, `IMDEnvelope.sol` | IMD's certificate format and the question envelope |
 | `src/interfaces/` | `IAdjudicator`, `ITruthMarket`: what the Sooth factory and markets call |
-| `src/net/` | Agent network: `SeerAgentRegistry`, `SeerNetAdjudicator`, `SeerNetVotes`, `SeerNetLens`, `SeerNetReputation`. Not deployed |
+| `src/net/` | Agent network: `SeerAgentRegistry`, `SeerNetPanel`, `SeerNetPayouts`, `SeerNetAdjudicator`, `SeerNetVotes`, `SeerNetLens`, `SeerNetReputation`. This version is not deployed |
+| `src/net/lib/` | `StakeTree` (sum tree of stake), `DrandBeacon` (drand quicknet check), `NetTime` (hourly draw slots) |
+| `script/drand-vectors.mjs` | Prints the drand quicknet values and the test key in EIP-2537 form, and checks them with the noble curves library |
 | `script/DeploySeerNet.s.sol` | Deploys the agent network. All addresses from env. No keys in the script |
 | `script/DeployAuditAdjudicators.s.sol` | Deploys V4, TwoSides V3 and (optional) KOL V3. All addresses from env. No keys in the script |
 | `script/Deploy*.s.sol` | Deploy scripts for the earlier versions |
@@ -43,41 +45,57 @@ V4 has two internal hooks, `_commitOpen` and `_softVeto`, for the agent network 
 
 ## Agent network: SeerAgentRegistry
 
-`src/net/SeerAgentRegistry.sol` is the shared stake registry for the Seer agent network ("pay to stake"). It is not deployed and no adjudicator uses it yet. Tests are in `test/net/`.
+`src/net/SeerAgentRegistry.sol` is the shared stake registry for the Seer agent network ("pay to stake"). Tests are in `test/net/`.
 
 What it does:
 - An agent joins with a USDG stake of at least `MIN_STAKE`. The agent is keyed by its **owner** (a cold wallet; a Safe is fine). An optional ERC-8004 agent id must belong to the owner (check off when `IDENTITY` is 0).
 - The owner can set one **operator** (hot key). The owner proposes it (`setOperator`) and the operator accepts (`acceptOperator`). It acts for the owner in votes (`resolve`) but can never move money. One address is never both an owner and an operator. `removeOperator` clears it and the proposed operator at once (`OperatorRemoved` for the active one, `PendingOperatorCleared` for the proposed one).
-- The network adjudicators are the **slashers**. The deployer binds them one time (`bindSlashers`). After that, there is no admin.
-- A slasher locks exactly `LOCK` for each vote (`lock`). It can `unlock` or `slash` only its own locks. Slashed tokens go to the slasher. `credit` adds stake (pull first), and reverts for an agent that is not joined (check `isJoined` first). If the stake cannot hold the amount (uint96 overflow), `credit` sends it to the owner's wallet, so one large stake cannot block a payout.
-- `strike`: `STRIKE_LIMIT` strikes inside any `STRIKE_WINDOW` (sliding) start a cool-off of `COOL_OFF`. A cooling agent takes no new lock. Strike times and the cool-off stay with the owner address after `withdraw`, so exit and rejoin does not clear them.
-- `eligible(owner, deadline)`: joined, not exiting, stake at least `MIN_STAKE`, free stake at least `LOCK`, joined at least `SENIORITY` before the deadline, not cooling.
+- The deployer binds the **slashers** and the **panel** one time (`bindSlashers(slashers, panel)`). The panel must name this registry. After that, there is no admin.
+- A slasher locks an amount (`lock(owner, amount)`; the network locks `seats * LOCK`). It can `unlock` or `slash` only its own locks. Slashed tokens go to the slasher. `credit` adds stake (pull first), and reverts for an agent that is not joined (check `isJoined` first). If the stake cannot hold the amount (uint96 overflow), `credit` sends it to the owner's wallet, so one large stake cannot block a payout.
+- Draw weight: the stake of an agent that is joined, not exiting, at or above `MIN_STAKE` and not cooling, else 0. Locked stake counts. Each change goes to the panel's stake tree (`SeerNetPanel.setStake`). A cool-off that ends changes nothing by itself: anyone calls `sync(owner)` to put the agent back.
+- Freeze: while the panel has a draw due in the current hour (`panel.frozen()`), every call that can change a weight reverts with `Frozen` (join, top-up, withdraw, exit, unlock, slash, credit, strike, sync). `lock` stays open. So no stake can move after the beacon is public. Claims and `noShow` wait for the freeze to end (at most 10 minutes).
+- `strike`: `STRIKE_LIMIT` strikes inside any `STRIKE_WINDOW` (sliding) start a cool-off of `COOL_OFF`. Strike times and the cool-off stay with the owner address after `withdraw`, so exit and rejoin does not clear them.
 - Exit: `withdrawFree` keeps `MIN_STAKE + locked` while active. `requestExit`, then `withdraw` after `UNBOND` and only when nothing is locked. Locks and slashes still apply after `requestExit`.
 
-## Agent network: SeerNetAdjudicator and SeerNetVotes
+## Agent network: the panel draw
 
-Not deployed. `src/net/SeerNetAdjudicator.sol` is `SeerIMDAdjudicatorV4` (profile `seer-net`, no bell). Its constructor creates `src/net/SeerNetVotes.sol`, the vote book. Bind `votes()` as the registry slasher. The reads for other apps are in `src/net/SeerNetLens.sol`, and ERC-8004 writes are in `src/net/SeerNetReputation.sol`. Separate contracts keep each one under 24,576 bytes.
+`src/net/SeerNetPanel.sol` keeps a sum tree of the draw weights (`StakeTree`, a port of Kleros `SortitionTrees` with 4 children per node) and draws seats from a drand beacon.
+
+- Randomness: drand quicknet (`bls-unchained-g1-rfc9380`, a beacon every 3 s). The panel checks each beacon on chain with the EIP-2537 BLS12-381 precompiles (Prague): `e(sig, -G2) * e(H(round), pk) == 1`. The public key, genesis and period are constructor settings. The constructor checks one real beacon (round 1,000,000), so a wrong key cannot deploy. A beacon is checked one time and then kept (`beacon(round)`); `verifyBeacon` is open to anyone.
+- Slots: each draw is at a whole UTC hour (the slot). The beacon round is the first one at or after slot + 60 s. The draw is open from that beacon's time until slot + 10 min. From the slot start until the due draws are done (or the 10 minutes end), the registry is frozen.
+- Draw: `k` seats with replacement, each seat with a chance of weight / total. A seat that lands on an owner that cannot sit is drawn again, at most `4 * k` tries in all. An owner can sit if: joined, not exiting, stake at least `MIN_STAKE`, not cooling at the slot start, joined at least `SENIORITY` before the market deadline, free stake for one more seat (`LOCK`), and the votes contract allows it (`canSit`: no proven leak, no missed reveal on this market).
+- The seed is `keccak256(beacon, chainid, votes, market, round)`, so each market and round gets its own panel from the same beacon.
+- Fewer than the minimum seats is a short draw: no seat is kept, and the round ends with no answer.
+- Reads: `panelOf(votes, market, round)` (members, seats and the record), `seatsOf`, `total`, `stakeOf`, `beaconRoundOf(slot)`, `beaconTime(round)`, `frozen`.
+
+## Agent network: SeerNetAdjudicator, SeerNetVotes and SeerNetPayouts
+
+`src/net/SeerNetAdjudicator.sol` is `SeerIMDAdjudicatorV4` (profile `seer-net`, no bell). Its constructor takes the registry, the panel and the payouts contract, and creates `src/net/SeerNetVotes.sol`, the vote book. `src/net/SeerNetPayouts.sol` holds all tokens (bounty, locks, bond) and is the only slasher of the registry. The reads for other apps are in `src/net/SeerNetLens.sol`, and ERC-8004 writes are in `src/net/SeerNetReputation.sol`. Separate contracts keep each one under 24,576 bytes.
 
 - A market that the creator does not open acts as V4.
-- `openNet` (creator, before the deadline): the question bytes (hash must be the market's, at most 8139 bytes), `resolutionSpecHash`, `resolveAfter` and a bounty. The bounty is paid by approve, by EIP-3009 `receiveWithAuthorization` (nonce bound to the config), or by Permit2 with the witness `SeerBounty(market, resolutionSpecHash, resolveAfter)`. A relayer can send the two signed ways.
+- `openNet` (creator, before the deadline): the question bytes (hash must be the market's, at most 8139 bytes), `resolutionSpecHash`, `resolveAfter` and a bounty. The bounty goes to `SeerNetPayouts`: by approve, by EIP-3009 `receiveWithAuthorization` (nonce bound to the config and to the payouts contract), or by Permit2 with the witness `SeerBounty(market, resolutionSpecHash, resolveAfter)`. A relayer can send the two signed ways. The first draw is at the first whole hour at or after `resolveAfter` (the deadline when it is 0).
 - `postClarification` (creator, before the deadline, at most 8). The root goes into every commit hash.
-- Round: commit 12 h from `resolveAfter` (the deadline when it is 0), then reveal 6 h. `resolveAfter` is at most 3 days after the deadline, and round 0 must end before `netLimit`. Commit hash = `keccak256(abi.encode(owner, votes, chainid, market, questionHash, clarificationsRoot, outcome, evidenceHash, salt))`. The owner or its operator votes. The first commit checks `eligible` and locks `LOCK`.
-- Outcomes: 1 YES, 2 NO, 3 INVALID, 4 TOO_EARLY. No round starts before `resolveAfter`, so no vote counts before it, and INVALID cannot win before it. A round takes YES, NO, INVALID or TOO_EARLY (the result is not public yet). The contract keeps a guard: a round that starts before `resolveAfter` takes only TOO_EARLY.
-- `finalize` (anyone): 3 reveals or more and `3 * votes >= 2 * revealed` attest the answer on the adjudicator with a `NET_VETO` window (rank 0). `NET_VETO` is a constructor setting (the challenge window): use 2 hours or more on mainnet. TOO_EARLY opens a new round (at most 2 times, then INVALID). Otherwise the market stays ACTIVE for the V4 IMD path.
+- Seats: each round draws `K = 7` seats (a re-vote draws `REVOTE_K = 15`). An owner can hold more than one seat. All counts are in seats: the tally, the quorum, the payout shares, the locks (`seats * LOCK`, taken at the draw) and the slashes.
+- `draw(market, sig)` (anyone, in the draw window, with the drand beacon): asks the panel for the seats and locks them. The commit phase starts at the draw. Nobody draws in the window: the round has no answer (`DrawMissed`), and there is no fall back to one agent, one vote.
+- Round: commit 12 h from the draw, then reveal 6 h. `resolveAfter` is at most 3 days after the deadline. The draw slot, its window and round 0 must end before `netLimit`. Commit hash = `keccak256(abi.encode(owner, votes, chainid, market, questionHash, clarificationsRoot, outcome, evidenceHash, salt))`. Only a seated owner (or its operator) commits; its vote weighs its seats.
+- Outcomes: 1 YES, 2 NO, 3 INVALID, 4 TOO_EARLY. No round starts before `resolveAfter`. A round takes YES, NO, INVALID or TOO_EARLY (the result is not public yet).
+- `finalize` (anyone): an answer needs at least `MIN_SEATS = 5` revealed seats (`MIN_RESEATS = 11` in a re-vote), `3 * top >= 2 * revealed`, and at least min(3, owners drawn) different owners who revealed. Then the adjudicator attests the answer with a `NET_VETO` window (rank 0). `NET_VETO` is a constructor setting (the challenge window): use 2 hours or more on mainnet. TOO_EARLY draws a new panel in the next hour (at most 2 times, then INVALID). Otherwise the market stays ACTIVE for the V4 IMD path.
+- No-show: a seated owner who does not commit gets one strike for the round (`noShow`, or at its claim), and no slash. A normal round counts for no-shows only after `finalize`. A re-vote counts only while the network answer is live. So a round that an IMD answer cut gives no no-show strike, because the seated owners could not commit.
 - In the `NET_VETO` window anyone can commit and relay an IMD answer. It replaces the network answer and emits `OverrideFlagged`. It applies at settle, after the IMD answer's veto window (`vetoPeriod`, at least `SAFETY_PERIOD` = 1 h). The guardian can veto it in that safety period. A guardian veto of the network answer sends the market back to ACTIVE.
-- `challenge` (anyone, in the `NET_VETO` window, once per market): pays a bond (`bondOf`: a tenth of the bounty, from `LOCK / 20` to `LOCK / 2`) and starts one re-vote round at once. The veto window grows by the round plus `NET_VETO`. `finalize` then closes the re-vote: a supermajority for another outcome replaces the answer, else it stands. The new answer always gets at least `NET_VETO` (finalize late extends the window). If that window does not fit before `netLimit`, the old answer stands. IMD can still replace the answer until the window ends. A second challenge is refused.
-- `reportLeak` in the commit phase: the leaker loses its lock and gets a strike. The reporter gets half.
-- `claim` (anyone, after the market is final). Each agent is judged by its latest reveal, with one exception: an agent in the attested majority stays in it. If the final outcome reverses the attested answer, it is slashed even if it voted again in the re-vote (for the same or another outcome).
-  - the final outcome: a winner, it shares the market's money;
-  - the attested answer of its round, reversed by the re-vote or by IMD: the lock is slashed (half to the reward, half to the market), one strike;
+- `challenge` (anyone, in the `NET_VETO` window, once per market): pays a bond (`bondOf`: a tenth of the bounty, from `LOCK / 20` to `LOCK / 2`) and starts one re-vote with a 15-seat draw in the next hour. The veto window grows by `PANEL_LAG` (70 min) plus the round plus `NET_VETO`. `finalize` then closes the re-vote: a supermajority for another outcome replaces the answer, else it stands. The new answer always gets at least `NET_VETO`. If that window does not fit before `netLimit`, the old answer stands. IMD can still replace the answer until the window ends. A second challenge is refused.
+- `reportLeak` in the commit phase: the leaker loses the lock of its seats and gets a strike. The reporter gets half.
+- `claim` (on `SeerNetPayouts`, anyone, after the market is final). Each owner is judged by its latest reveal, with one exception: an owner in the attested majority stays in it. If the final outcome reverses the attested answer, its attested seats are slashed even if it voted again in the re-vote.
+  - the final outcome: a winner, it shares the market's money by seats;
+  - the attested answer of its round, reversed by the re-vote or by IMD: its seats are slashed (half to the reward, half to the market), one strike;
   - another outcome: an honest minority, a strike and no pay, no slash;
-  - a missed reveal: slashed.
+  - a missed reveal: its seats are slashed (and its attested seats too, if the attested answer was reversed);
+  - a no-show: one strike per round, no slash.
   - The claim applies the slash itself, so nobody can claim first to dodge it. A guardian veto of the network answer is not a reversal.
 - The bond goes back to the challenger (`claimBond`) when the final outcome differs from the challenged answer (or on a timeout). Else it goes to the winners. `claimReward(market, requestId)` pays the reward to the committer of the IMD request whose answer settled the market. With no IMD answer, it pays the challenger when the re-vote changed the answer. So a challenger can never take the reward of the IMD payer.
 - `reclaimBounty` sends unpaid money to the creator when there is no winner, or 30 days after the timeout.
 - Callbacks: the creator may `setCallback`. `challenge` calls `seerChallenged`, and `notifyResolved` (anyone, once, after the market is final) calls `seerResolved`. Each call has a 200k gas cap; a failure only emits `CallbackFailed`. Settle itself never calls out.
-- Reputation: `SeerNetReputation.publishReputation(market, from, count)` (anyone, after the adjudicator settled the market) writes one ERC-8004 `giveFeedback` per agent: tag1 `seerResolve`, tag2 the final outcome, value 100 (win), 0 (minority) or -100 (slashed or leak). Agents with no 8004 id are skipped. Each write has a 300k gas cap; a failure emits `ReputationSkipped`. Claims and settle never call ERC-8004. The feedback comes from the `SeerNetReputation` address (not the adjudicator), so readers call `getSummary(agentId, [SeerNetReputation], "seerResolve", "")`. `feedbackURI` and `feedbackHash` are empty; the evidence of each vote is in the `EvidenceSubmitted` events of `SeerNetVotes`.
-- Reads (`SeerNetLens`): `resultFor` (Reality.eth bytes32), `isFinalized`, `getExpectedPayouts`, `getFinalAnswerIfMatches`, `getQuestion`, `ready`, `netState`, and the ERC-8033 shape `getResolution`, `getCommits`, `getReveals`. On `SeerNetVotes`: `netMarket`, `voteOf`, `votersOf`, `votersAt` (a slice), `resultOf`, `commitHashOf`, `bondOf`.
+- Reputation: `SeerNetReputation.publishReputation(market, from, count)` (anyone, after the adjudicator settled the market) writes one ERC-8004 `giveFeedback` per agent: tag1 `seerResolve`, tag2 the final outcome, value 100 (win), 0 (minority or no-show) or -100 (slashed or leak). Agents with no 8004 id are skipped. Each write has a 300k gas cap; a failure emits `ReputationSkipped`. Claims and settle never call ERC-8004. Readers call `getSummary(agentId, [SeerNetReputation], "seerResolve", "")`. The evidence of each vote is in the `EvidenceSubmitted` events of `SeerNetVotes`.
+- Reads (`SeerNetLens`): `resultFor` (Reality.eth bytes32), `isFinalized`, `getExpectedPayouts`, `getFinalAnswerIfMatches` (seats and locked amount), `getQuestion`, `ready`, `netState`, `panelOf`, `drawStatus`, and the ERC-8033 shape `getResolution`, `getCommits`, `getReveals` (with seats). On `SeerNetVotes`: `netMarket`, `voteOf`, `votersOf`, `votersAt` (a slice), `resultOf`, `commitHashOf`, `canSit`. On `SeerNetPayouts`: `moneyOf`, `positionOf`, `bondOf`, `reclaimAt`, `bountyNonce`, `bountyWitness`.
 - Agents must use a new salt in each round. A salt from an earlier reveal is public, so anyone could report the new commit as a leak.
 
 ## Build and test
@@ -87,6 +105,8 @@ git submodule update --init --recursive
 forge build
 forge test     # needs the public RPC https://rpc.testnet.chain.robinhood.com
 ```
+
+The drand tests need the EIP-2537 precompiles (Prague). The flow tests sign beacons with a local test key (`test/net/DrandTestKey.sol`): the G1MSM precompile computes `sk * H(round)` for any round, and one of these signatures is checked against the noble curves library (`script/drand-vectors.mjs`). The real quicknet beacons (rounds 1,000,000 and 34,766,536) are checked in `test/net/panel/DrandBeacon.t.sol` and on the fork in `test/net/DeploySeerNetFork.t.sol`.
 
 ## Deploy
 
@@ -115,7 +135,8 @@ forge script script/DeploySeerNet.s.sol \
 ```
 
 - `SEER_NET_TOKEN`: Mock USDG (above) has no EIP-3009, so agents use approve or Permit2. Real USDG `0x7E955252E15c84f5768B83c41a71F9eba181802F` also has EIP-3009.
-- Defaults: stake 100 USDG, lock 20 USDG, unbond 2 days, 3 strikes in 30 days give a 7-day cool-off, challenge window 24 h (`SEER_CHALLENGE_SECONDS`), IMD veto 1 h.
-- The script checks the chain id, the code at each address, Permit2, the 8004 pair, and that the factory's timeout fits a round, a challenge and its re-vote.
-- It deploys the registry, the adjudicator (with its vote book), the lens and the reputation writer, and binds the vote book as the only slasher. Then the node admin admits the adjudicator (`setAdjudicatorAllowed`).
+- Defaults: stake 100 USDG, lock 20 USDG per seat, unbond 2 days, 3 strikes in 30 days give a 7-day cool-off, challenge window 24 h (`SEER_CHALLENGE_SECONDS`), IMD veto 1 h.
+- drand: the script has the quicknet values (chain hash `52db9ba7...e971`, genesis 1692803367, period 3 s, the public key and the beacon of round 1,000,000), from `https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/info`. It refuses other values. `SEER_DRAND_TEST=1` takes a test key, for fork tests only.
+- The script checks the chain id, the code at each address, Permit2, the 8004 pair, that the drand sample beacon verifies on this chain (the EIP-2537 precompiles), and that the factory's timeout fits a round, a challenge and its re-vote (each with its panel wait).
+- It deploys the registry, the panel, the payouts contract, the adjudicator (with its vote book), the lens and the reputation writer. It binds the payouts contract as the only slasher, the panel to the registry, and the vote book to the panel and the payouts. Then the node admin admits the adjudicator (`setAdjudicatorAllowed`). The script prints that command and never sends it.
 - `test/net/DeploySeerNetFork.t.sol` runs the same deploy on a fork with no broadcast.

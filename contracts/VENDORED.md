@@ -24,3 +24,13 @@ Robinhood testnet against node A as deployed (`test/seer/NodeAFork.sol`).
 Note (audit F-156): `ITruthMarket.sol` says a veto keeps trading closed. On node A as
 deployed, a veto puts the market back to LIVE, and trading opens again before the
 deadline. The fork tests check node A's real behavior. The file stays unmodified.
+
+## Adapted code (modified, MIT)
+
+Two libraries in `src/net/lib/` are adapted from other MIT projects. Each file keeps the
+original copyright notice and names the source.
+
+| File | Source | Changes |
+|---|---|---|
+| `StakeTree.sol` | Kleros `SortitionTrees` (kleros-v2, `contracts/src/libraries/SortitionTrees.sol`) | One tree, K = 4, owner addresses as ids, no court logic |
+| `DrandBeacon.sol` | Randamu `bls-solidity` `BLS2.sol` (archived, "Experimental, unaudited") | One DST (drand quicknet), raw EIP-2537 points, every precompile call and return length checked, a `verify` that does not revert |
