@@ -6,6 +6,8 @@ import {SeerIMDAdjudicatorV4} from "src/adjudicators/SeerIMDAdjudicatorV4.sol";
 import {ISeerAgentRegistry} from "src/net/ISeerAgentRegistry.sol";
 import {ISeerNet} from "src/net/ISeerNet.sol";
 import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
+import {ISeerNetPanel} from "src/net/ISeerNetPanel.sol";
+import {ISeerNetPayouts} from "src/net/ISeerNetPayouts.sol";
 
 /**
  * @title SeerNetAdjudicator
@@ -17,10 +19,13 @@ import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
  *  the network path before the deadline (SeerNetVotes.openNet), with an optional
  *  bounty. A market that is not opened acts as V4.
  *
- *  The votes live in SeerNetVotes, which this contract creates (`votes`). Only
- *  `votes` can attest a network answer (attestNet), after its rounds:
- *   1. commitVote, 2. revealVote, 3. finalize (quorum 3, 2/3 supermajority),
- *   4. settle here after NET_VETO, 5. claim on `votes`.
+ *  The votes live in SeerNetVotes, which this contract creates (`votes`). The
+ *  stake tree and the random panel are in SeerNetPanel, the money in
+ *  SeerNetPayouts. Only `votes` can attest a network answer (attestNet), after
+ *  its rounds:
+ *   1. draw (a stake-weighted panel of 7 seats, drand beacon), 2. commitVote,
+ *   3. revealVote, 4. finalize (5 of 7 seats revealed, 2/3 of revealed seats),
+ *   5. settle here after NET_VETO, 6. claim on SeerNetPayouts.
  *
  *  IMD stays on top:
  *   - An IMD answer attested first blocks a network answer.
@@ -60,10 +65,14 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
         bool overturned; // the IMD answer that replaced it has another outcome
     }
 
-    /// @notice The vote book, created here. A slasher of the registry.
+    /// @notice The vote book, created here.
     SeerNetVotes public immutable votes;
     /// @notice The shared stake registry.
     ISeerAgentRegistry public immutable registry;
+    /// @notice The stake tree and the draw.
+    ISeerNetPanel public immutable panel;
+    /// @notice Tokens and registry locks (the registry slasher).
+    ISeerNetPayouts public immutable payouts;
 
     /// @notice The network answer of a market. One per market at most.
     mapping(address => NetAnswer) public netAnswerOf;
@@ -76,7 +85,9 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
         address attester_,
         uint64 maxValidity_,
         uint64 challengeWindow_,
-        ISeerAgentRegistry registry_
+        ISeerAgentRegistry registry_,
+        ISeerNetPanel panel_,
+        ISeerNetPayouts payouts_
     )
         SeerIMDAdjudicatorV4(
             marketFactory_,
@@ -88,13 +99,16 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
         )
     {
         require(
-            address(registry_) != address(0) && challengeWindow_ != 0
+            address(registry_) != address(0) && address(panel_) != address(0)
+                && address(payouts_) != address(0) && challengeWindow_ != 0
                 && vetoPeriod_ >= SAFETY_PERIOD,
             InvalidPolicy()
         );
         NET_VETO = challengeWindow_;
         registry = registry_;
-        votes = new SeerNetVotes(registry_);
+        panel = panel_;
+        payouts = payouts_;
+        votes = new SeerNetVotes(registry_, panel_, payouts_);
     }
 
     // ─── Identity ──────────────────────────────────────────────────
@@ -108,7 +122,8 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
     }
 
     /// @notice The code hash holds every setting. `votes` is created here, so its
-    ///         code is fixed by this contract's code too.
+    ///         code is fixed by this contract's code too. The panel and the payouts
+    ///         are named by address.
     function profileHash() external view override returns (bytes32) {
         return keccak256(
             abi.encode(
@@ -117,7 +132,9 @@ contract SeerNetAdjudicator is SeerIMDAdjudicatorV4 {
                 address(this),
                 address(this).codehash,
                 address(votes),
-                address(registry)
+                address(registry),
+                address(panel),
+                address(payouts)
             )
         );
     }

@@ -8,7 +8,12 @@ import {SeerNetAdjudicator} from "src/net/SeerNetAdjudicator.sol";
 import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
 import {SeerNetLens} from "src/net/SeerNetLens.sol";
 import {SeerNetReputation} from "src/net/SeerNetReputation.sol";
+import {SeerNetPanel} from "src/net/SeerNetPanel.sol";
+import {SeerNetPayouts} from "src/net/SeerNetPayouts.sol";
+import {ISeerNetPanel} from "src/net/ISeerNetPanel.sol";
+import {ISeerNetPayouts} from "src/net/ISeerNetPayouts.sol";
 import {IReputationRegistry} from "src/net/IReputationRegistry.sol";
+import {DrandBeacon} from "src/net/lib/DrandBeacon.sol";
 
 interface IFactoryBufferNet {
     function invalidationBuffer() external view returns (uint64);
@@ -19,10 +24,12 @@ interface IReputationIdentity {
 }
 
 /**
- * @notice Deploy the Seer agent network: SeerAgentRegistry, SeerNetAdjudicator (it
+ * @notice Deploy the Seer agent network: SeerAgentRegistry, SeerNetPanel (the stake
+ *         tree and the drand quicknet check), SeerNetPayouts, SeerNetAdjudicator (it
  *         creates SeerNetVotes), SeerNetLens and, when an ERC-8004 reputation
- *         registry is set, SeerNetReputation. It binds SeerNetVotes as the only
- *         slasher of the registry, so no admin is left.
+ *         registry is set, SeerNetReputation. It binds SeerNetPayouts as the only
+ *         slasher of the registry, the panel to the registry, and the votes to the
+ *         panel and the payouts. Each bind is one time, so no admin is left.
  *
  *  Every address comes from the environment. There are no keys in this file. Sign
  *  with your own wallet (--ledger, --trezor, --account or --interactive).
@@ -60,11 +67,22 @@ interface IReputationIdentity {
  *   SEER_UNBOND [2 days], SEER_STRIKE_LIMIT [3], SEER_STRIKE_WINDOW [30 days],
  *   SEER_COOL_OFF [7 days]. Amounts are in token units (USDG has 6 decimals).
  *
+ * drand quicknet (the panel's randomness) is fixed in this file: chain hash, public
+ * key, genesis, period and one real beacon (round 1,000,000), all from
+ *   https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/info
+ *   https://api.drand.sh/52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971/public/1000000
+ * (fetched 2026-12-12; script/drand-vectors.mjs turns them into the EIP-2537 form).
+ * The panel constructor verifies the beacon, so a wrong key cannot deploy. For a fork
+ * test only, SEER_DRAND_TEST=1 takes SEER_DRAND_PK (256 bytes), SEER_DRAND_GENESIS,
+ * SEER_DRAND_PERIOD, SEER_DRAND_SAMPLE_ROUND and SEER_DRAND_SAMPLE_SIG (128 bytes)
+ * instead. It needs a chain other than 46630, or SEER_ALLOW_TEST_ATTESTER=1.
+ *
  * Permit2 is a constant in the contracts (0x000000000022D473030F116dDEE9F6B43aC78BA3,
  * the same on every chain). The script checks that it has code.
  *
  * After it runs, the node admin must call
- * MarketFactory.setAdjudicatorAllowed(<SeerNetAdjudicator>, true).
+ * MarketFactory.setAdjudicatorAllowed(<SeerNetAdjudicator>, true). The script prints
+ * the command and never sends it.
  */
 contract DeploySeerNet is Script {
     /// @dev Used only to check SEER_ATTESTER on chain 46630, never as a default.
@@ -75,6 +93,30 @@ contract DeploySeerNet is Script {
     uint256 constant SETTLE_MARGIN = 1 days;
     uint256 constant MIN_PUBLIC_TIME = 1 days;
     uint256 constant ROUND = 18 hours;
+    uint256 constant PANEL_LAG = 70 minutes;
+    /// @dev Node A on 46630: the factory and its admin (for the printed command).
+    address constant FACTORY_46630 = 0x7c807cE75011de0f66Cce10C61bD1FBCF5B72C09;
+    address constant NODE_ADMIN_46630 = 0x826e65B6Bf3561E00d2653046764574389aD23A9;
+    /// @dev The 2026-12-10 adjudicator that this network replaces.
+    address constant OLD_ADJUDICATOR_46630 = 0x488486d3757c268E09f28455bAE347b5007D6fE8;
+
+    /// @dev drand quicknet (see the header for the source).
+    bytes32 constant QUICKNET_CHAIN_HASH =
+        0x52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971;
+    uint64 constant QUICKNET_GENESIS = 1692803367;
+    uint64 constant QUICKNET_PERIOD = 3;
+    /// @dev Compressed G2 key, as the info endpoint gives it.
+    bytes constant QUICKNET_PK_COMPRESSED =
+        hex"83cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d1064510d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a";
+    /// @dev The same key, uncompressed (EIP-2537: x.c0, x.c1, y.c0, y.c1).
+    bytes constant QUICKNET_PK = hex"000000000000000000000000000000000d1fec758c921cc22b0e17e63aaf4bcb5ed66304de9cf809bd274ca73bab4af5a6e9c76a4bc09e76eae8991ef5ece45a"
+        hex"0000000000000000000000000000000003cf0f2896adee7eb8b5f01fcad3912212c437e0073e911fb90022d3e760183c8c4b450b6a0a6c3ac6a5776a2d106451"
+        hex"000000000000000000000000000000000e5db2b6bfbb01c867749cadffca88b36c24f3012ba09fc4d3022c5c37dce0f977d3adb5d183c7477c442b1f04515273"
+        hex"0000000000000000000000000000000001a714f2edb74119a2f2b0d5a7c75ba902d163700a61bc224ededd8e63aef7be1aaf8e93d7a9718b047ccddb3eb5d68b";
+    uint64 constant QUICKNET_SAMPLE_ROUND = 1000000;
+    /// @dev Round 1,000,000: compressed 83ad29e4...088abe72, randomness b22aad47...d1440af3.
+    bytes constant QUICKNET_SAMPLE_SIG = hex"0000000000000000000000000000000003ad29e4c409f9470fc2ef02f90214df49e02b441a1a241a82d622d9f608ef98fd8b11a029f1bee9d9e83b45088abe72"
+        hex"0000000000000000000000000000000001776ff7408b39c5f6f9fa50746efd7eea17fbb61f2e7b9c849ff0528e5a3deeedd029d0df345199963d75ba93b5a02a";
 
     struct Config {
         uint256 chainId;
@@ -97,10 +139,19 @@ contract DeploySeerNet is Script {
         uint64 coolOff;
         bool allowNoGuardian;
         bool allowTestAttester;
+        // drand
+        bool drandTest;
+        bytes drandPk;
+        uint64 drandGenesis;
+        uint64 drandPeriod;
+        uint64 drandSampleRound;
+        bytes drandSampleSig;
     }
 
     struct Deployed {
         SeerAgentRegistry registry;
+        SeerNetPanel panel;
+        SeerNetPayouts payouts;
         SeerNetAdjudicator adjudicator;
         SeerNetVotes votes;
         SeerNetLens lens;
@@ -129,6 +180,20 @@ contract DeploySeerNet is Script {
         c.coolOff = uint64(_num("SEER_COOL_OFF", 7 days, type(uint64).max));
         c.allowNoGuardian = vm.envOr("SEER_ALLOW_NO_GUARDIAN", false);
         c.allowTestAttester = vm.envOr("SEER_ALLOW_TEST_ATTESTER", false);
+        c.drandTest = vm.envOr("SEER_DRAND_TEST", false);
+        if (c.drandTest) {
+            c.drandPk = vm.envBytes("SEER_DRAND_PK");
+            c.drandGenesis = uint64(vm.envUint("SEER_DRAND_GENESIS"));
+            c.drandPeriod = uint64(vm.envUint("SEER_DRAND_PERIOD"));
+            c.drandSampleRound = uint64(vm.envUint("SEER_DRAND_SAMPLE_ROUND"));
+            c.drandSampleSig = vm.envBytes("SEER_DRAND_SAMPLE_SIG");
+        } else {
+            c.drandPk = QUICKNET_PK;
+            c.drandGenesis = QUICKNET_GENESIS;
+            c.drandPeriod = QUICKNET_PERIOD;
+            c.drandSampleRound = QUICKNET_SAMPLE_ROUND;
+            c.drandSampleSig = QUICKNET_SAMPLE_SIG;
+        }
     }
 
     function _num(string memory key, uint256 dflt, uint256 max)
@@ -148,6 +213,8 @@ contract DeploySeerNet is Script {
         vm.stopBroadcast();
 
         console2.log("SeerAgentRegistry  ", address(d.registry));
+        console2.log("SeerNetPanel       ", address(d.panel));
+        console2.log("SeerNetPayouts     ", address(d.payouts));
         console2.log("SeerNetAdjudicator ", address(d.adjudicator));
         console2.log("SeerNetVotes       ", address(d.votes));
         console2.log("SeerNetLens        ", address(d.lens));
@@ -161,6 +228,14 @@ contract DeploySeerNet is Script {
         console2.log("8004 reputation    ", c.reputation);
         console2.log("vetoSeconds        ", uint256(c.vetoSeconds));
         console2.log("challengeWindow    ", uint256(c.challengeWindow));
+        console2.log("drand genesis      ", uint256(c.drandGenesis));
+        console2.log("drand period       ", uint256(c.drandPeriod));
+        if (!c.drandTest) {
+            console2.log("drand chain hash (quicknet)");
+            console2.logBytes32(QUICKNET_CHAIN_HASH);
+        } else {
+            console2.log("drand: TEST KEY (SEER_DRAND_TEST=1), not quicknet");
+        }
         console2.log("profileHash");
         console2.logBytes32(d.adjudicator.profileHash());
         // Agents scan NetOpened logs from here (seer-agent config.toml from_block).
@@ -170,8 +245,41 @@ contract DeploySeerNet is Script {
                 "ERC-8004 readers: getSummary(agentId, [SeerNetReputation], \"seerResolve\", \"\")"
             );
         }
+        _printNext(c, address(d.adjudicator));
+    }
+
+    /// @dev Prints the node admin's command. This script never sends it.
+    function _printNext(Config memory c, address adjudicator) internal pure {
+        if (c.marketFactory != FACTORY_46630) {
+            console2.log(
+                "Next: the node admin calls setAdjudicatorAllowed(<SeerNetAdjudicator>, true)."
+            );
+            return;
+        }
         console2.log(
-            "Next: the node admin calls setAdjudicatorAllowed(<SeerNetAdjudicator>, true)."
+            string.concat(
+                "Next (node admin ",
+                vm.toString(NODE_ADMIN_46630),
+                " signs, not this script):"
+            )
+        );
+        console2.log(
+            string.concat(
+                "cast send ",
+                vm.toString(FACTORY_46630),
+                " \"setAdjudicatorAllowed(address,bool)\" ",
+                vm.toString(adjudicator),
+                " true --rpc-url https://rpc.testnet.chain.robinhood.com --from ",
+                vm.toString(NODE_ADMIN_46630),
+                " --ledger"
+            )
+        );
+        console2.log(
+            string.concat(
+                "Optional, after the new one works: the same call with the 2026-12-10 adjudicator ",
+                vm.toString(OLD_ADJUDICATOR_46630),
+                " and false."
+            )
         );
     }
 
@@ -215,16 +323,38 @@ contract DeploySeerNet is Script {
         );
         // The unbond must cover a whole vote: a lock is never released before claims.
         require(c.unbond >= 1 days, "SEER_UNBOND is too short");
+        if (c.drandTest) {
+            require(
+                block.chainid != 46630 || c.allowTestAttester,
+                "SEER_DRAND_TEST needs a chain other than 46630, or SEER_ALLOW_TEST_ATTESTER=1"
+            );
+        } else {
+            require(
+                keccak256(c.drandPk) == keccak256(QUICKNET_PK)
+                    && c.drandGenesis == QUICKNET_GENESIS
+                    && c.drandPeriod == QUICKNET_PERIOD,
+                "drand values are not quicknet"
+            );
+        }
+        // The EIP-2537 precompiles (0x0b, 0x0f, 0x10) must answer: the sample beacon
+        // must verify on this chain.
+        require(
+            DrandBeacon.verify(c.drandSampleRound, c.drandSampleSig, c.drandPk),
+            "the drand sample beacon does not verify on this chain (EIP-2537 precompiles)"
+        );
         uint256 buffer = IFactoryBufferNet(c.marketFactory).invalidationBuffer();
         // V4 rule (configureMarket): the public has time to commit.
         require(
             buffer >= CREATOR_WINDOW + c.vetoSeconds + SETTLE_MARGIN + MIN_PUBLIC_TIME,
             "the factory's invalidation buffer is too short for SEER_VETO_SECONDS"
         );
-        // Network rule: a round, its window, a challenge with a re-vote and one more
-        // window, and the settle margin all fit before the timeout.
+        // Network rule: a round (with its panel wait), its window, a challenge with
+        // a re-vote (and its panel wait) and one more window, and the settle margin
+        // all fit before the timeout.
         require(
-            buffer >= 2 * ROUND + 2 * uint256(c.challengeWindow) + SETTLE_MARGIN,
+            buffer
+                >= 2 * (ROUND + PANEL_LAG) + 2 * uint256(c.challengeWindow)
+                    + SETTLE_MARGIN,
             "the factory's invalidation buffer is too short for SEER_CHALLENGE_SECONDS"
         );
     }
@@ -242,6 +372,15 @@ contract DeploySeerNet is Script {
             c.strikeWindow,
             c.coolOff
         );
+        d.panel = new SeerNetPanel(
+            address(d.registry),
+            c.drandPk,
+            c.drandGenesis,
+            c.drandPeriod,
+            c.drandSampleRound,
+            c.drandSampleSig
+        );
+        d.payouts = new SeerNetPayouts(d.registry);
         d.adjudicator = new SeerNetAdjudicator(
             c.marketFactory,
             c.vetoSeconds,
@@ -250,12 +389,18 @@ contract DeploySeerNet is Script {
             c.attester,
             c.maxValidity,
             c.challengeWindow,
-            d.registry
+            d.registry,
+            ISeerNetPanel(address(d.panel)),
+            ISeerNetPayouts(address(d.payouts))
         );
         d.votes = d.adjudicator.votes();
+        d.payouts.bindVotes(address(d.votes));
+        address[] memory v = new address[](1);
+        v[0] = address(d.votes);
+        d.panel.bindVotes(v);
         address[] memory s = new address[](1);
-        s[0] = address(d.votes);
-        d.registry.bindSlashers(s);
+        s[0] = address(d.payouts);
+        d.registry.bindSlashers(s, address(d.panel));
         d.lens = new SeerNetLens(d.votes);
         if (c.reputation != address(0)) {
             d.reputation =

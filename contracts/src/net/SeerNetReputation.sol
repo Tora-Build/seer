@@ -16,6 +16,7 @@ interface IAgentIds {
             uint64 joinedAt,
             uint64 exitAt,
             uint64 coolUntil,
+            uint96 weight,
             address op,
             address pendingOp,
             uint256 agentId
@@ -33,10 +34,11 @@ interface IAgentIds {
  *  prints this address.
  *  Feedback:
  *   - tag1 "seerResolve", tag2 the final outcome ("YES", "NO", "INVALID");
+ *   - the value is per owner, not per seat;
  *   - value 100: the agent's latest reveal was the final outcome;
  *     value 0: an honest minority vote;
- *     value -100: a missed reveal, a proven leak, or an attested majority that the
- *     final outcome reversed;
+ *     value -100: a missed reveal, a proven leak, a seated owner that did not
+ *     commit (no-show), or an attested majority that the final outcome reversed;
  *   - valueDecimals 0; endpoint, feedbackURI empty; feedbackHash 0. The evidence
  *     is in Seer's own EvidenceSubmitted events.
  *  Agents with no ERC-8004 id in the registry, and neutral votes (TOO_EARLY, an
@@ -90,7 +92,7 @@ contract SeerNetReputation {
             address owner = part[next - from];
             (uint8 fin, uint8 result) = votes.resultOf(market, owner);
             if (fin == 0) revert ISeerNet.NotFinal();
-            (,,,,,,, uint256 agentId) = registry.agents(owner);
+            (,,,,,,,, uint256 agentId) = registry.agents(owner);
             bool write = agentId != 0 && result != 0 && result != C_NEUTRAL;
             if (write && gasleft() < REP_GAS * 64 / 63 + 30_000) return next;
             _done[market][next >> 8] |= 1 << (next & 255);

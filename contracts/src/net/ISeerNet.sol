@@ -3,7 +3,7 @@ pragma solidity ^0.8.33;
 
 /// @title ISeerNet
 /// @notice Types, events and errors of the Seer agent network vote path
-///         (SeerNetVotes and SeerNetAdjudicator).
+///         (SeerNetVotes, SeerNetPayouts and SeerNetAdjudicator).
 interface ISeerNet {
     // ---------------------------------------------------------------- types
 
@@ -43,43 +43,48 @@ interface ISeerNet {
         uint96 bounty;
     }
 
-    /// @notice Network data of one market.
+    /// @notice Network data of one market. Counts are SEATS (a drawn agent may hold
+    ///         several seats). The money of a market is in SeerNetPayouts.
     struct NetMarket {
         address creator; // gets reclaimed money
-        uint64 roundStart; // commit phase start of the current round
+        uint64 roundStart; // commit phase start of the current round (the draw time)
         uint8 state; // NetState
-        uint8 round; // 0 first, +1 for each TOO_EARLY reopen
+        uint8 round; // 0 first, +1 for each TOO_EARLY reopen, +1 for the re-vote
         uint8 clarifications; // count
         uint8 netOutcome; // Outcome of the network answer (0 = none)
         uint64 resolveAfter;
-        uint16 revealed; // reveals in the current round
-        uint96 bounty; // what the creator paid in
-        uint96 collected; // bounty plus slashed locks of this market
-        uint96 paid; // paid out of `collected` (winners and reclaims)
-        uint16[5] tally; // reveals per Outcome in the current round
+        uint64 drawAt; // slot start of the draw of the current round
+        uint64 drawnAt; // 0 = the current round is not drawn yet
+        uint8 k; // seats asked for in the current round (7, or 15 in a re-vote)
+        uint8 filled; // seats drawn in the current round
+        uint8 agentsDrawn; // distinct owners drawn in the current round
+        uint8 revealers; // distinct owners that revealed in the current round
+        uint16 revealed; // revealed seats in the current round
+        uint16[5] tally; // revealed seats per Outcome in the current round
         bytes32 questionHash;
         bytes32 resolutionSpecHash;
         bytes32 clarificationsRoot;
-        // net-4: challenge, re-vote and payout records.
-        uint16[5] last; // agents whose latest reveal (round >= base) is this Outcome
+        uint16[5] last; // seats of each owner's latest reveal (round >= base), per Outcome
         uint8 base; // first round that counts for payouts (the round after a reopen)
         uint8 ansRound; // round that gave the network answer
         uint8 reOutcome; // network answer that stands after the re-vote
         uint8 revote; // 0 none, 1 running, 2 done
-        bool bondDone; // the bond is settled: kept for the challenger, or in `collected`
         address challenger;
-        uint96 bond; // the bond; 0 once it went to `collected` or back (claimBond)
-        uint96 reward; // for the IMD committer of the final answer, else the challenger
-        uint96 rewardPaid;
     }
 
-    /// @notice One agent's vote on one market (keyed by the registry owner).
+    /// @notice One agent's vote on one market (keyed by the registry owner). Round
+    ///         bitmaps use bit r for round r (rounds 0..3).
     struct Vote {
         bytes32 commitHash;
-        uint96 paid; // bounty paid to this agent
         uint8 round; // round of the last commit
         uint8 outcome; // revealed Outcome
         uint8 flags; // see SeerNetVotes F_* (F_MAJORITY 32: attested majority, voted again)
+        uint8 seats; // seats in the round of the last commit
+        uint8 majSeats; // seats of the attested-majority vote (F_MAJORITY)
+        uint8 drawn; // seats in the latest round with seats
+        uint8 seated; // rounds with seats
+        uint8 committed; // rounds with a commit
+        uint8 struck; // rounds whose no-show strike is applied
     }
 
     // ---------------------------------------------------------------- events
@@ -115,12 +120,25 @@ interface ISeerNet {
     event NetAnswered(
         address indexed market, uint8 round, uint8 outcome, uint16 votes, uint16 revealed
     );
-    event NetReopened(address indexed market, uint8 round, uint64 roundStart);
+    /// @notice A TOO_EARLY supermajority opened a new round. Its draw is at drawAt.
+    event NetReopened(address indexed market, uint8 round, uint64 drawAt);
+    /// @notice The panel of the round is drawn. The commit phase starts now.
+    event PanelReady(
+        address indexed market, uint8 round, uint8 k, uint8 filled, uint8 agentsDrawn
+    );
+    /// @notice Nobody drew the panel in its window: the round has no agreement.
+    event DrawMissed(address indexed market, uint8 round);
+    /// @notice A seated owner did not commit in the round: one strike.
+    event NoShow(address indexed market, address indexed owner, uint8 round);
     event NetNoAgreement(address indexed market, uint8 round, uint16 revealed);
     /// @notice The network answer left the market: replaced by IMD, or vetoed.
     event NetCleared(address indexed market, uint8 state);
     event Claimed(
-        address indexed market, address indexed owner, uint96 paid, uint8 result
+        address indexed market,
+        address indexed owner,
+        uint96 paid,
+        uint8 result,
+        uint8 seats
     );
     event BountyReclaimed(address indexed market, address indexed to, uint96 amount);
     /// @notice A bonded challenge of the network answer. A re-vote round starts.
@@ -176,4 +194,9 @@ interface ISeerNet {
     error NotRewarded();
     error LowGas();
     error BadConfig();
+    error NotSeated();
+    error AlreadyDrawn();
+    error NotPayouts();
+    error NotVotes();
+    error NotNoShow();
 }

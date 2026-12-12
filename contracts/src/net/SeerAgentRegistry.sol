@@ -13,6 +13,7 @@ import {IIdentityRegistry} from "src/net/IIdentityRegistry.sol";
 import {ISeerAgentRegistry} from "src/net/ISeerAgentRegistry.sol";
 import {IERC3009} from "src/net/IERC3009.sol";
 import {IPermit2} from "src/net/IPermit2.sol";
+import {ISeerNetPanel} from "src/net/ISeerNetPanel.sol";
 
 /**
  * @title SeerAgentRegistry
@@ -22,10 +23,19 @@ import {IPermit2} from "src/net/IPermit2.sol";
  *    Safe). The owner holds the money. An optional OPERATOR (hot key) acts for the
  *    owner in votes. The operator can never move money.
  *  - An address is never both an owner and an operator.
- *  - The network adjudicators are the slashers. The deployer binds them one time.
- *    After that, there is no admin.
- *  - A slasher locks exactly LOCK for each vote. A slasher can unlock or slash only
- *    its own locks. Slashed tokens go to the slasher, which splits them.
+ *  - The network payouts contract is the slasher. The deployer binds it and the
+ *    panel one time. After that, there is no admin.
+ *  - Draw weight: an agent's stake while it is joined, not exiting, not cooling
+ *    off and at MIN_STAKE or more; else 0. Each change of the weight is sent to
+ *    the panel's stake tree (SeerNetPanel.setStake). After a cool-off ends, anyone
+ *    calls sync to put the agent back.
+ *  - Freeze: in a slot with a due panel draw, the panel is frozen for up to
+ *    10 minutes. Then every call that can change a weight or free stake reverts
+ *    with Frozen (join, top-up, withdraw, exit, credit, slash, strike, unlock,
+ *    sync). lock, resolve, the operator calls and the views stay open.
+ *  - A slasher locks seats * LOCK for each drawn panel seat. A slasher can unlock
+ *    or slash only its own locks. Slashed tokens go to the slasher, which splits
+ *    them.
  *  - Strikes use a sliding window. STRIKE_LIMIT strikes in any STRIKE_WINDOW start
  *    a cool-off of COOL_OFF. An agent that cools off cannot take a new lock.
  *  - Exit: requestExit, then withdraw after UNBOND when no stake is locked.
@@ -51,6 +61,7 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         uint64 joinedAt; // 0 = not joined
         uint64 exitAt; // 0 = active
         uint64 coolUntil; // no new lock before this time
+        uint96 weight; // draw weight last sent to the panel
         address op; // active operator (hot key), 0 = none
         address pendingOp; // proposed operator, 0 = none
         uint256 agentId; // ERC-8004 agent id, 0 = none
@@ -137,6 +148,8 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     mapping(address op => address owner) public ownerOfOp;
     mapping(address account => bool) public slasher;
     bool public bound;
+    /// @inheritdoc ISeerAgentRegistry
+    address public panel;
     mapping(address by => mapping(address owner => uint96)) public lockedBy;
     /// @notice Sum of the stake of all agents.
     uint256 public totalStake;
@@ -153,6 +166,13 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
 
     modifier onlyJoined(address owner) {
         if (agents[owner].joinedAt == 0) revert NotJoined();
+        _;
+    }
+
+    /// @dev No weight or free stake may change while a panel draw is due.
+    modifier notFrozen() {
+        address p = panel;
+        if (p != address(0) && ISeerNetPanel(p).frozen()) revert Frozen();
         _;
     }
 
@@ -192,9 +212,11 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     function join(uint96 amount, uint256 agentId, string calldata uri)
         external
         nonReentrant
+        notFrozen
     {
         _join(msg.sender, amount, agentId, uri);
         token.safeTransferFrom(msg.sender, address(this), amount);
+        _sync(msg.sender);
     }
 
     /// @notice Joins `owner` with an EIP-3009 authorization (real USDG). Anyone can
@@ -208,12 +230,13 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         uint256 agentId,
         address operator,
         Auth calldata auth
-    ) external nonReentrant {
+    ) external nonReentrant notFrozen {
         _join(owner, amount, agentId, "");
         _bindOperator(owner, operator);
         _receive(
             owner, amount, joinNonce(owner, operator, agentId, amount, auth.salt), auth
         );
+        _sync(owner);
     }
 
     /// @notice Joins `owner` with a Permit2 signature. Anyone can send it. The owner
@@ -229,19 +252,21 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         uint256 nonce,
         uint256 deadline,
         bytes calldata sig
-    ) external nonReentrant {
+    ) external nonReentrant notFrozen {
         _join(owner, amount, agentId, "");
         _bindOperator(owner, operator);
         bytes32 witness = keccak256(
             abi.encode(STAKE_WITNESS_TYPEHASH, operator, agentId, uint256(amount))
         );
         _permit2(owner, amount, nonce, deadline, witness, STAKE_WITNESS_TYPE, sig);
+        _sync(owner);
     }
 
     /// @notice Adds `amount` to the caller's stake. Approve the token first.
-    function topUp(uint96 amount) external nonReentrant {
+    function topUp(uint96 amount) external nonReentrant notFrozen {
         _topUp(msg.sender, amount);
         token.safeTransferFrom(msg.sender, address(this), amount);
+        _sync(msg.sender);
     }
 
     /// @notice Adds `amount` to `owner`'s stake with an EIP-3009 authorization.
@@ -249,9 +274,11 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     function topUpWithAuthorization(address owner, uint96 amount, Auth calldata auth)
         external
         nonReentrant
+        notFrozen
     {
         _topUp(owner, amount);
         _receive(owner, amount, topUpNonce(owner, amount, auth.salt), auth);
+        _sync(owner);
     }
 
     /// @notice Adds `amount` to `owner`'s stake with a Permit2 signature and the
@@ -262,10 +289,11 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         uint256 nonce,
         uint256 deadline,
         bytes calldata sig
-    ) external nonReentrant {
+    ) external nonReentrant notFrozen {
         _topUp(owner, amount);
         bytes32 witness = keccak256(abi.encode(TOPUP_WITNESS_TYPEHASH, uint256(amount)));
         _permit2(owner, amount, nonce, deadline, witness, TOPUP_WITNESS_TYPE, sig);
+        _sync(owner);
     }
 
     /// @notice Proposes `newOp` as the operator. `newOp` must call acceptOperator.
@@ -342,7 +370,12 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     }
 
     /// @notice Withdraws stake above MIN_STAKE + locked. Only while active.
-    function withdrawFree(uint96 amount) external nonReentrant onlyJoined(msg.sender) {
+    function withdrawFree(uint96 amount)
+        external
+        nonReentrant
+        notFrozen
+        onlyJoined(msg.sender)
+    {
         if (amount == 0) revert ZeroAmount();
         Agent storage a = agents[msg.sender];
         if (a.exitAt != 0) revert NotActive();
@@ -352,21 +385,24 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         a.stake -= amount;
         totalStake -= amount;
         emit FreeWithdrawn(msg.sender, amount, a.stake);
+        _sync(msg.sender);
 
         token.safeTransfer(msg.sender, amount);
     }
 
     /// @notice Starts the exit. The agent is no longer eligible and takes no new lock.
-    function requestExit() external onlyJoined(msg.sender) {
+    function requestExit() external notFrozen onlyJoined(msg.sender) {
         Agent storage a = agents[msg.sender];
         if (a.exitAt != 0) revert NotActive();
         a.exitAt = uint64(block.timestamp);
         emit ExitRequested(msg.sender, a.exitAt);
+        _sync(msg.sender);
     }
 
     /// @notice Pays all stake to the owner and deletes the agent. Needs UNBOND after
     ///         requestExit and no locked stake. The strike times and coolUntil stay.
-    function withdraw() external nonReentrant onlyJoined(msg.sender) {
+    /// @dev The weight is already 0 (requestExit synced it).
+    function withdraw() external nonReentrant notFrozen onlyJoined(msg.sender) {
         Agent storage a = agents[msg.sender];
         if (a.exitAt == 0) revert NotExiting();
         if (block.timestamp < uint256(a.exitAt) + UNBOND) revert Unbonding();
@@ -387,34 +423,42 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
 
     // ---------------------------------------------------------------- deployer
 
-    /// @notice Binds the slashers. The deployer calls it one time. Then no admin is left.
-    function bindSlashers(address[] calldata s) external {
+    /// @notice Binds the slashers and the panel (its registry must be this
+    ///         contract). The deployer calls it one time. Then no admin is left.
+    function bindSlashers(address[] calldata s, address panel_) external {
         if (msg.sender != deployer) revert NotDeployer();
         if (bound) revert AlreadyBound();
         if (s.length == 0) revert BadConfig();
+        if (panel_.code.length == 0 || ISeerNetPanel(panel_).registry() != address(this))
+        {
+            revert BadPanel();
+        }
         bound = true;
+        panel = panel_;
         for (uint256 i; i < s.length; ++i) {
             if (s[i] == address(0)) revert ZeroAddress();
             slasher[s[i]] = true;
         }
-        emit SlashersBound(s);
+        emit SlashersBound(s, panel_);
     }
 
     // ---------------------------------------------------------------- slasher
 
     /// @inheritdoc ISeerAgentRegistry
-    function lock(address owner) external onlySlasher onlyJoined(owner) {
+    /// @dev The weight counts locked stake too, so a lock needs no sync.
+    function lock(address owner, uint96 amount) external onlySlasher onlyJoined(owner) {
+        if (amount == 0) revert ZeroAmount();
         Agent storage a = agents[owner];
         if (a.exitAt != 0) revert NotActive();
         if (block.timestamp < a.coolUntil) revert CoolingOff();
-        if (a.stake - a.locked < LOCK) revert NoFreeStake();
-        a.locked += LOCK;
-        lockedBy[msg.sender][owner] += LOCK;
-        emit Locked(owner, msg.sender, LOCK);
+        if (a.stake - a.locked < amount) revert NoFreeStake();
+        a.locked += amount;
+        lockedBy[msg.sender][owner] += amount;
+        emit Locked(owner, msg.sender, amount);
     }
 
     /// @inheritdoc ISeerAgentRegistry
-    function unlock(address owner, uint96 amount) external onlySlasher {
+    function unlock(address owner, uint96 amount) external notFrozen onlySlasher {
         uint96 own = lockedBy[msg.sender][owner];
         if (amount > own) revert OverLock();
         lockedBy[msg.sender][owner] = own - amount;
@@ -423,7 +467,12 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     }
 
     /// @inheritdoc ISeerAgentRegistry
-    function slash(address owner, uint96 amount) external nonReentrant onlySlasher {
+    function slash(address owner, uint96 amount)
+        external
+        nonReentrant
+        notFrozen
+        onlySlasher
+    {
         uint96 own = lockedBy[msg.sender][owner];
         if (amount > own) revert OverLock();
         Agent storage a = agents[owner];
@@ -432,6 +481,7 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         a.stake -= amount;
         totalStake -= amount;
         emit Slashed(owner, msg.sender, amount);
+        _sync(owner);
 
         if (amount != 0) token.safeTransfer(msg.sender, amount);
     }
@@ -444,6 +494,7 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     function credit(address owner, uint96 amount)
         external
         nonReentrant
+        notFrozen
         onlySlasher
         onlyJoined(owner)
     {
@@ -459,10 +510,11 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         a.stake += amount;
         totalStake += amount;
         emit Credited(owner, msg.sender, amount);
+        _sync(owner);
     }
 
     /// @inheritdoc ISeerAgentRegistry
-    function strike(address owner) external onlySlasher onlyJoined(owner) {
+    function strike(address owner) external notFrozen onlySlasher onlyJoined(owner) {
         Strikes storage s = _strikes[owner];
         s.at[s.next] = uint64(block.timestamp);
         s.next = uint8((uint256(s.next) + 1) % STRIKE_LIMIT);
@@ -474,6 +526,7 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
             delete _strikes[owner];
         }
         emit Struck(owner, n, a.coolUntil);
+        _sync(owner);
     }
 
     /// @inheritdoc ISeerAgentRegistry
@@ -486,7 +539,17 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         emit Tallied(owner, correct, votes, wins);
     }
 
+    /// @inheritdoc ISeerAgentRegistry
+    function sync(address owner) external notFrozen {
+        _sync(owner);
+    }
+
     // ---------------------------------------------------------------- views
+
+    /// @inheritdoc ISeerAgentRegistry
+    function weightOf(address owner) external view returns (uint96) {
+        return agents[owner].weight;
+    }
 
     /// @inheritdoc ISeerAgentRegistry
     function resolve(address caller) external view returns (address owner) {
@@ -714,6 +777,27 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
             emit OperatorRemoved(owner, old);
         }
         if (pending != address(0)) emit PendingOperatorCleared(owner, pending);
+    }
+
+    /// @dev The draw weight rule.
+    function _weight(Agent storage a) internal view returns (uint96) {
+        return a.joinedAt != 0 && a.exitAt == 0 && a.stake >= MIN_STAKE
+            && block.timestamp >= a.coolUntil
+            ? a.stake
+            : 0;
+    }
+
+    /// @dev Sends a changed weight to the panel. Before the panel is bound, it
+    ///      stores nothing (sync later puts the agent in the tree).
+    function _sync(address owner) internal {
+        address p = panel;
+        if (p == address(0)) return;
+        Agent storage a = agents[owner];
+        uint96 w = _weight(a);
+        if (w != a.weight) {
+            a.weight = w;
+            ISeerNetPanel(p).setStake(owner, w);
+        }
     }
 
     /// @dev Counts the stored strikes in [now - STRIKE_WINDOW, now].
