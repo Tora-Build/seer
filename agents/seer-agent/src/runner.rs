@@ -78,6 +78,11 @@ pub fn secret_name(name: &str) -> bool {
 /// Default arguments. The prompt goes in on stdin. Tools: web search and fetch
 /// only (no shell, no files). Change them in config.toml `runner.args`.
 ///
+/// claude: `--tools` only makes the tools available. `claude -p` denies every
+/// tool that needs a permission prompt, and WebSearch and WebFetch do. So
+/// `--allowedTools` allows the same two. `--strict-mcp-config` keeps the user's
+/// MCP servers out of the run.
+///
 /// codex has no default. `codex exec` runs shell commands with no approval, and
 /// its read-only sandbox still reads every file of the user: the agent home, the
 /// keystore and a password file. A stranger's question can steer it. Run codex
@@ -92,6 +97,9 @@ pub fn default_args(kind: &str) -> Option<Vec<String>> {
                 "text",
                 "--tools",
                 "WebSearch,WebFetch",
+                "--allowedTools",
+                "WebSearch,WebFetch",
+                "--strict-mcp-config",
             ]
             .map(String::from)
             .to_vec(),
@@ -323,12 +331,17 @@ mod tests {
         assert!(format!("{e}").contains("no default runner.args"));
         c.args = Some(vec!["exec".into(), "-".into()]);
         assert!(Runner::from_config(&c).is_ok());
-        // claude keeps its safe default: web tools only.
-        assert!(
-            default_args("claude")
-                .unwrap()
-                .join(" ")
-                .contains("WebSearch,WebFetch")
+        // claude keeps its safe default: web tools only, and they are allowed
+        // (claude -p denies a tool that needs a permission prompt).
+        let d = default_args("claude").unwrap().join(" ");
+        assert!(d.contains("--tools WebSearch,WebFetch"));
+        assert!(d.contains("--allowedTools WebSearch,WebFetch"));
+        assert!(d.contains("--strict-mcp-config"));
+        assert!(!d.contains("Bash") && !d.contains("Read"));
+        // The prompt goes on stdin: no variadic flag is last with a free value after it.
+        assert_eq!(
+            default_args("claude").unwrap().last().unwrap(),
+            "--strict-mcp-config"
         );
     }
 
