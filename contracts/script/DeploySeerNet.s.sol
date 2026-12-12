@@ -238,8 +238,12 @@ contract DeploySeerNet is Script {
         }
         console2.log("profileHash");
         console2.logBytes32(d.adjudicator.profileHash());
-        // Agents scan NetOpened logs from here (seer-agent config.toml from_block).
-        console2.log("from_block (agents)", block.number);
+        // Agents scan NetOpened logs from the deploy block (seer-agent config.toml
+        // from_block). On an Arbitrum chain block.number is the L1 block, so it is
+        // not printed: use the blockNumber of the first receipt in the broadcast file.
+        console2.log(
+            "from_block (agents): blockNumber of the first receipt in broadcast/DeploySeerNet.s.sol/<chain id>/run-latest.json"
+        );
         if (address(d.reputation) != address(0)) {
             console2.log(
                 "ERC-8004 readers: getSummary(agentId, [SeerNetReputation], \"seerResolve\", \"\")"
