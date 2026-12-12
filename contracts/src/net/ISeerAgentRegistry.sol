@@ -94,14 +94,16 @@ interface ISeerAgentRegistry {
     function isJoined(address owner) external view returns (bool);
 
     /// @notice Sends the owner's draw weight to the panel again (anyone). Use it
-    ///         after a cool-off ends; every other change syncs itself.
+    ///         once the owner is SENIORITY old, and after a cool-off ends; every
+    ///         other change syncs itself.
     function sync(address owner) external;
 
     /// @notice The panel that holds the stake tree (0 until bindSlashers).
     function panel() external view returns (address);
 
     /// @notice The draw weight last sent to the panel: the stake while the owner
-    ///         is joined, not exiting, not cooling and at MIN_STAKE or more, else 0.
+    ///         is joined for SENIORITY or longer, not exiting, not cooling and at
+    ///         MIN_STAKE or more, else 0.
     function weightOf(address owner) external view returns (uint96);
 
     /// @notice True if the owner can take one seat (LOCK) for a vote with this

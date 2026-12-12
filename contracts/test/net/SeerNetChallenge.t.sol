@@ -387,6 +387,9 @@ contract SeerNetChallengeTest is NetBase {
         ISeerNet.NetMarket memory n = votes.netMarket(m);
         assertEq(n.last[NO], 16);
         assertEq(n.last[YES], 2);
+        // Before any claim: the switchers' 8 seats do not count as agreeing.
+        assertEq(lens.agreeing(m), 8);
+        assertEq(lens.agreeingOwners(m), 2);
         for (uint256 i; i < 3; ++i) {
             (, uint8 r) = votes.resultOf(m, agents[i]);
             assertEq(r, votes.C_REVERSED());
@@ -394,6 +397,7 @@ contract SeerNetChallengeTest is NetBase {
         _claimAll();
         // the switchers' 8 re-vote seats left the winner count
         assertEq(payouts.moneyOf(m).minusSeats, 8);
+        assertEq(lens.agreeing(m), 8); // the same after the claims
         for (uint256 i; i < 3; ++i) {
             assertEq(_free(agents[i]), STAKE - 2 * LOCK);
             assertEq(usdg.balanceOf(agents[i]), 0);
@@ -523,6 +527,47 @@ contract SeerNetChallengeTest is NetBase {
     }
 
     /// The claim applies the slash itself: claiming first cannot dodge it.
+    /// An attested-majority owner that reports its own re-vote commit as a leak
+    /// still loses its majority seats when the re-vote reverses the answer.
+    function test_revote_selfLeak_doesNotDodgeMajoritySlash() public {
+        address alt = address(0xA17);
+        _open(BOUNTY);
+        _round(_outs(YES, YES, YES)); // 2 seats each
+        votes.finalize(m);
+        _challenge();
+        address[] memory who = new address[](4);
+        (who[0], who[1], who[2], who[3]) = (agents[0], agents[3], agents[4], agents[5]);
+        _drawFor(who); // 4 seats each
+        uint64 start = votes.netMarket(m).roundStart;
+        _commit(agents[0], NO);
+        vm.prank(alt);
+        votes.reportLeak(m, agents[0], NO, EV, _salt(agents[0]));
+        for (uint256 i = 3; i < 6; ++i) _commit(agents[i], NO);
+        vm.warp(start + COMMIT);
+        for (uint256 i = 3; i < 6; ++i) _reveal(agents[i], NO);
+        vm.warp(start + COMMIT + REVEAL);
+        votes.finalize(m);
+        _settle();
+        assertEq(adj.getMarketState(m).outcome, 0); // NO
+        (, uint8 r) = votes.resultOf(m, agents[0]);
+        assertEq(r, votes.C_LEAKED());
+        _claimAll();
+        // The leak (4 seats) and the 2 attested seats are slashed.
+        (uint96 stake0,,,,,,,,) = reg.agents(agents[0]);
+        assertEq(stake0, STAKE - 6 * LOCK);
+        assertEq(_free(agents[0]), STAKE - 6 * LOCK);
+        // With ALT's leak half, the owner is still worse off than a plain reversal.
+        assertLt(
+            uint256(stake0) + usdg.balanceOf(alt),
+            STAKE - 2 * LOCK
+        );
+        payouts.claimReward(m, bytes32(0));
+        payouts.claimBond(m);
+        // Only the share rounding dust is left.
+        assertLe(_owed(), 2);
+        assertEq(usdg.balanceOf(address(payouts)), _owed());
+    }
+
     function test_claim_cannotDodgeSlash() public {
         _yesAnswer();
         _imd(STRANGER, "c-1", 0);

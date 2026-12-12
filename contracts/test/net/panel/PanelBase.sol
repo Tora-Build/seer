@@ -109,6 +109,13 @@ abstract contract PanelBase is Test {
         }
     }
 
+    /// Sends each listed agent's weight to the tree (once it is SENIORITY old).
+    function _syncAll() internal {
+        for (uint256 i; i < agents.length; ++i) {
+            reg.sync(agents[i]);
+        }
+    }
+
     /// The test key's beacon for `slot`, after warping to its time.
     function _beacon(uint64 slot) internal returns (bytes memory) {
         uint64 br = panel.beaconRoundOf(slot);

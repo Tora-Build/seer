@@ -43,11 +43,18 @@ interface IPanelRegistry {
  *    after slot + DRAW_DELAY. The draw is allowed from the beacon time until
  *    slot + DRAW_WINDOW. The freeze ends when all due draws of the slot are done,
  *    or at slot + DRAW_WINDOW.
- *  - Draw: k seats with replacement. A landing on an owner that cannot sit is
- *    drawn again, at most 4 * k tries in all. An owner can sit if: joined, not
- *    exiting, stake >= MIN_STAKE, not cooling at the slot start, joined at least
- *    SENIORITY before the market deadline, free stake for one more seat (LOCK),
- *    and the votes contract allows it (canSit).
+ *  - Draw: k seats with replacement. A landing on an owner that cannot take one
+ *    more seat takes that owner out of this draw (its range is skipped in the
+ *    next tries), so stake that cannot sit never uses up the tries. At most
+ *    4 * k tries in all. An owner can sit if: joined, not exiting, stake >=
+ *    MIN_STAKE, not cooling at the slot start, joined at least SENIORITY before
+ *    the market deadline, room for one more seat, and the votes contract allows
+ *    it (canSit).
+ *  - Room: an owner's seats in one draw are at most its free stake at the slot
+ *    start, in seats (LOCK), divided by the number of draws scheduled for the
+ *    slot (floor). So all draws of a slot fit in the owner's free stake, and the
+ *    panel of a market does not depend on the order in which the slot's draws
+ *    run. With one draw in the slot, this is free stake / LOCK.
  *  - Fewer than minSeats seats: a short draw. No seat is stored.
  *  No admin after the deploy: the deployer binds the votes contracts once.
  */
@@ -80,8 +87,13 @@ contract SeerNetPanel is ISeerNetPanel {
     /// @notice Bound votes contracts.
     mapping(address => bool) public isVotes;
     bool public bound;
-    /// @notice Due draws per slot.
+    /// @notice Due draws per slot (a draw takes one off).
     mapping(uint64 slot => uint32) public pending;
+    /// @notice Draws scheduled for each slot (never goes down). Each owner's room
+    ///         in one draw is its slot-start free seats divided by this.
+    mapping(uint64 slot => uint32) public scheduled;
+    /// @dev Seats each owner got in its latest slot: slot << 16 | seats.
+    mapping(address owner => uint256) internal _slotSeats;
     /// @notice keccak256 of each verified beacon signature (0 = not verified).
     mapping(uint64 round => bytes32) public beacon;
 
@@ -164,6 +176,7 @@ contract SeerNetPanel is ISeerNetPanel {
     function schedule(uint64 slot) external {
         if (!isVotes[msg.sender]) revert NotVotes();
         ++pending[slot];
+        ++scheduled[slot];
     }
 
     /// @notice Verifies and stores a drand beacon (anyone). A draw does it too.
@@ -220,6 +233,9 @@ contract SeerNetPanel is ISeerNetPanel {
         uint256[] storage list = _members[msg.sender][q.market][q.round];
         for (uint256 i; i < members.length; ++i) {
             list.push(uint256(uint160(members[i])) | uint256(seats[i]) << 160);
+            uint256 ss = _slotSeats[members[i]];
+            uint256 used = ss >> 16 == q.slot ? uint16(ss) : 0;
+            _slotSeats[members[i]] = uint256(q.slot) << 16 | (used + seats[i]);
         }
         emit PanelDrawn(
             msg.sender, q.market, q.round, q.br, members, seats, filled, tries
@@ -245,7 +261,21 @@ contract SeerNetPanel is ISeerNetPanel {
         q.seed = keccak256(abi.encode(b, block.chainid, msg.sender, q.market, q.round));
     }
 
-    /// @dev The draw loop. Owner data is read once per owner and cached.
+    /// @dev Draw state: owners seen (room cached), and the ranges taken out.
+    struct Pick {
+        address[] seen;
+        uint256[] room; // seats the owner may take in this draw
+        uint8[] got;
+        uint256 n;
+        uint256[] exStart; // ranges out of this draw, sorted by start
+        uint256[] exLen;
+        uint256 ex;
+        uint256 left; // tree total minus the ranges out
+    }
+
+    /// @dev The draw loop. Owner data is read once per owner and cached. An
+    ///      owner that cannot take one more seat leaves the draw: its range of
+    ///      the tree is skipped from then on.
     function _pick(Req memory q)
         internal
         view
@@ -256,46 +286,72 @@ contract SeerNetPanel is ISeerNetPanel {
             uint16 tries
         )
     {
-        uint256 total_ = _tree.total();
-        if (total_ == 0) return (members, seats, 0, 0);
         uint256 max = 4 * uint256(q.k);
-        address[] memory seen = new address[](max);
-        uint256[] memory free = new uint256[](max); // 0 = cannot sit
-        uint8[] memory got = new uint8[](max);
-        uint256 n;
-        while (filled < q.k && tries < max) {
-            uint256 r = uint256(keccak256(abi.encode(q.seed, tries))) % total_;
+        Pick memory p;
+        p.left = _tree.total();
+        p.seen = new address[](max);
+        p.room = new uint256[](max);
+        p.got = new uint8[](max);
+        p.exStart = new uint256[](max);
+        p.exLen = new uint256[](max);
+        uint32 ways = scheduled[q.slot];
+        while (filled < q.k && tries < max && p.left != 0) {
+            uint256 r = uint256(keccak256(abi.encode(q.seed, tries))) % p.left;
             ++tries;
+            // Map r over the ranges that are out (in start order).
+            for (uint256 j; j < p.ex; ++j) {
+                if (r >= p.exStart[j]) r += p.exLen[j];
+                else break;
+            }
             address o = _tree.draw(r);
             uint256 i;
-            while (i < n && seen[i] != o) ++i;
-            if (i == n) {
-                seen[i] = o;
-                free[i] = _free(o, q);
-                ++n;
+            while (i < p.n && p.seen[i] != o) ++i;
+            if (i == p.n) {
+                p.seen[i] = o;
+                p.room[i] = _room(o, q, ways);
+                ++p.n;
             }
-            if (free[i] >= (uint256(got[i]) + 1) * LOCK) {
-                ++got[i];
+            if (p.got[i] < p.room[i]) {
+                ++p.got[i];
                 ++filled;
             }
+            if (p.got[i] >= p.room[i]) _out(p, o);
         }
         uint256 m;
-        for (uint256 i; i < n; ++i) {
-            if (got[i] != 0) ++m;
+        for (uint256 i; i < p.n; ++i) {
+            if (p.got[i] != 0) ++m;
         }
         members = new address[](m);
         seats = new uint8[](m);
         m = 0;
-        for (uint256 i; i < n; ++i) {
-            if (got[i] != 0) {
-                members[m] = seen[i];
-                seats[m++] = got[i];
+        for (uint256 i; i < p.n; ++i) {
+            if (p.got[i] != 0) {
+                members[m] = p.seen[i];
+                seats[m++] = p.got[i];
             }
         }
     }
 
-    /// @dev Free stake of an owner that can sit, else 0.
-    function _free(address o, Req memory q) internal view returns (uint256) {
+    /// @dev Takes `o`'s range out of the draw (sorted insert).
+    function _out(Pick memory p, address o) internal view {
+        uint256 st = _tree.startOf(o);
+        uint256 len = _tree.stakeOf(o);
+        uint256 j = p.ex;
+        while (j != 0 && p.exStart[j - 1] > st) {
+            p.exStart[j] = p.exStart[j - 1];
+            p.exLen[j] = p.exLen[j - 1];
+            --j;
+        }
+        p.exStart[j] = st;
+        p.exLen[j] = len;
+        ++p.ex;
+        p.left -= len;
+    }
+
+    /// @dev Seats an owner may take in this draw (0 = cannot sit): its free seats
+    ///      at the slot start divided by the draws of the slot, and never more
+    ///      than its free seats now.
+    function _room(address o, Req memory q, uint32 ways) internal view returns (uint256) {
         (
             uint96 stake,
             uint96 locked,
@@ -305,10 +361,15 @@ contract SeerNetPanel is ISeerNetPanel {
         ) = _registry.agents(o);
         if (
             joinedAt == 0 || exitAt != 0 || stake < MIN_STAKE || coolUntil > q.slot
-                || uint256(joinedAt) + SENIORITY > q.deadline
+                || uint256(joinedAt) + SENIORITY > q.deadline || stake < locked
                 || !ISeerNetVotes(msg.sender).canSit(q.market, o)
         ) return 0;
-        return stake - locked;
+        uint256 now_ = (stake - locked) / LOCK;
+        uint256 ss = _slotSeats[o];
+        // Seats locked by earlier draws of this slot were free at the slot start.
+        uint256 atStart = now_ + (ss >> 16 == q.slot ? uint16(ss) : 0);
+        uint256 share = atStart / (ways == 0 ? 1 : ways);
+        return share < now_ ? share : now_;
     }
 
     function _store(uint64 round, bytes memory sig) internal returns (bytes32 b) {

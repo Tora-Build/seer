@@ -25,10 +25,11 @@ import {ISeerNetPanel} from "src/net/ISeerNetPanel.sol";
  *  - An address is never both an owner and an operator.
  *  - The network payouts contract is the slasher. The deployer binds it and the
  *    panel one time. After that, there is no admin.
- *  - Draw weight: an agent's stake while it is joined, not exiting, not cooling
- *    off and at MIN_STAKE or more; else 0. Each change of the weight is sent to
- *    the panel's stake tree (SeerNetPanel.setStake). After a cool-off ends, anyone
- *    calls sync to put the agent back.
+ *  - Draw weight: an agent's stake while it is joined for SENIORITY or longer,
+ *    not exiting, not cooling off and at MIN_STAKE or more; else 0. Each change of
+ *    the weight is sent to the panel's stake tree (SeerNetPanel.setStake). When
+ *    the agent is SENIORITY old, and after a cool-off ends, anyone calls sync to
+ *    put the agent in the tree.
  *  - Freeze: in a slot with a due panel draw, the panel is frozen for up to
  *    10 minutes. Then every call that can change a weight or free stake reverts
  *    with Frozen (join, top-up, withdraw, exit, credit, slash, strike, unlock,
@@ -780,9 +781,12 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     }
 
     /// @dev The draw weight rule.
+    ///      An owner joins the tree only once it is SENIORITY old (sync then), so
+    ///      new stake can never fill the tree with weight that cannot sit.
     function _weight(Agent storage a) internal view returns (uint96) {
         return a.joinedAt != 0 && a.exitAt == 0 && a.stake >= MIN_STAKE
             && block.timestamp >= a.coolUntil
+            && block.timestamp >= uint256(a.joinedAt) + SENIORITY
             ? a.stake
             : 0;
     }

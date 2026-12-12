@@ -93,6 +93,9 @@ contract SeerNetForkTest is NodeAFork {
             reg.join(400e6, 0, "");
             vm.stopPrank();
         }
+        // Agents enter the stake tree once SENIORITY old (sync).
+        vm.warp(block.timestamp + 1 days);
+        for (uint256 i; i < 3; ++i) reg.sync(agents[i]);
         DEADLINE = uint64(block.timestamp) + 3 days;
         stable.mint(CREATOR, 10_000e6);
         vm.startPrank(CREATOR);

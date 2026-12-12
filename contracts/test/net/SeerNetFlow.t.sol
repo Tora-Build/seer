@@ -42,6 +42,9 @@ contract SeerNetFlowTest is NetBase {
 
     function setUp() public override {
         super.setUp();
+        // Agents enter the stake tree once SENIORITY old (sync).
+        vm.warp(block.timestamp + 1 days);
+        for (uint256 i; i < agents.length; ++i) reg.sync(agents[i]);
         _mint(CHAL, 100e6);
         vm.prank(CHAL);
         usdg.approve(address(payouts), type(uint256).max);
@@ -87,6 +90,37 @@ contract SeerNetFlowTest is NetBase {
             uint8 f = payouts.positionOf(m, agents[i]).flags;
             if (f & 1 != 0 && f & 2 == 0) payouts.claim(m, agents[i]);
         }
+    }
+
+    /// Draw gas with 306 equal agents (in-test gas; no intrinsic or L1 part). The
+    /// gates leave room under seer-agent's max_gas_per_tx (4M in the example
+    /// policy) after its 1.2x margin.
+    function test_gas_drawManyAgents() public {
+        for (uint256 i; i < 300; ++i) {
+            address a = address(uint160(0xA9E0000 + i));
+            agents.push(a);
+            _mint(a, STAKE);
+            vm.startPrank(a);
+            usdg.approve(address(reg), type(uint256).max);
+            reg.join(STAKE, 0, "");
+            vm.stopPrank();
+        }
+        vm.warp(block.timestamp + 1 days);
+        for (uint256 i; i < agents.length; ++i) reg.sync(agents[i]);
+        _open(BOUNTY);
+        uint256 g7 = _drawReal();
+        _vote(YES, address(0));
+        votes.finalize(m);
+        vm.prank(CHAL);
+        votes.challenge(m, EV, "");
+        uint256 g15 = _drawReal();
+        ISeerNet.NetMarket memory n = votes.netMarket(m);
+        assertEq(n.filled, 15);
+        emit log_named_uint("votes.draw gas, k=7, 306 agents", g7);
+        emit log_named_uint("votes.draw gas, k=15, 306 agents", g15);
+        emit log_named_uint("re-vote owners drawn", n.agentsDrawn);
+        assertLt(g7, 1_800_000);
+        assertLt(g15, 3_200_000);
     }
 
     /// Open, the freeze in the slot, the draw, a unanimous vote, settle, and claims
@@ -167,6 +201,30 @@ contract SeerNetFlowTest is NetBase {
         assertEq(reg.strikesInWindow(away), 1);
         assertEq(_free(away), STAKE); // no slash
         assertEq(usdg.balanceOf(address(payouts)), _owed());
+    }
+
+    /// A no-show that nobody reported is struck at its claim, with the same NoShow
+    /// event, so feeds that count NoShow events see it.
+    function test_flow_noShowAtClaimEmits() public {
+        _open(BOUNTY);
+        _drawReal();
+        address away;
+        uint8 least = 255;
+        for (uint256 i; i < 6; ++i) {
+            uint8 s = _seatsOf(agents[i]);
+            if (s != 0 && s < least) (least, away) = (s, agents[i]);
+        }
+        _vote(YES, away);
+        votes.finalize(m);
+        if (_state() != uint8(ISeerNet.NetState.ATTESTED)) _imd(CREATOR, "c-1", 1);
+        _settle();
+        vm.expectEmit(address(votes));
+        emit ISeerNet.NoShow(m, away, 0);
+        payouts.claim(m, away);
+        assertEq(reg.strikesInWindow(away), 1);
+        // Once: noShow for that round is refused now.
+        vm.expectRevert(ISeerNet.NotNoShow.selector);
+        votes.noShow(m, away, 0);
     }
 
     /// A challenge: the re-vote draws 15 seats in the next slot; the agents reverse

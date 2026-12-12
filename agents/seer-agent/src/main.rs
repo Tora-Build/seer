@@ -406,17 +406,25 @@ async fn main() -> Result<()> {
             }
         }
         Cmd::Draw { market } => {
-            let mut agent = agent(&home, pw).await?;
-            let nm = agent.chain.net_market(market).await?;
-            let t = agent.chain.chain_time().await?;
+            // No agent home lock: this works while the service runs on this home
+            // (it reads no outbox or store). Its gas is not added to the service's
+            // daily usage.
+            let cfg = Config::load(&home)?;
+            let policy = Policy::load(&home)?;
+            let signer = load_signer(&home, &cfg, pw)?;
+            let mut chain = Chain::connect(&cfg, Some(signer)).await?;
+            chain.check_chain_id().await?;
+            chain.bind_net().await?;
+            let nm = chain.net_market(market).await?;
+            let t = chain.chain_time().await?;
             if !nm.voting() || nm.drawn() {
                 bail!(
                     "no draw is due: round {} is drawn or no round runs",
                     nm.round
                 );
             }
-            let br = agent.chain.clock.round_of(nm.draw_at);
-            let bt = agent.chain.clock.time_of(br);
+            let br = chain.clock.round_of(nm.draw_at);
+            let bt = chain.clock.time_of(br);
             if t < bt || t >= nm.draw_ends() {
                 bail!(
                     "the draw window is {} to {} (chain time {})",
@@ -425,10 +433,22 @@ async fn main() -> Result<()> {
                     seer_agent::util::rfc3339(t)
                 );
             }
-            let mut rep = Default::default();
-            let tx = agent.relay_draw(market, br, t, &mut rep).await?;
+            let beacons =
+                seer_agent::drand::BeaconSource::http(&cfg.drand.urls, cfg.drand.timeout_secs);
+            let mut usage = Default::default();
+            let tx = seer_agent::run::send_draw(
+                &chain,
+                &policy,
+                &mut usage,
+                &beacons,
+                &mut Default::default(),
+                chain.cfg.votes,
+                market,
+                br,
+            )
+            .await?;
             println!("drawn in {tx} (beacon round {br})");
-            panel(&agent.chain, market).await?;
+            panel(&chain, market).await?;
         }
         Cmd::Panel { market } => {
             let cfg = Config::load(&home)?;
@@ -644,8 +664,10 @@ async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<
         match src.check_info().await {
             Ok(u) => {
                 line(true, "drand", format!("{u} serves quicknet"));
-                // A round some minutes old, so every relay has it.
-                let r = clock.round_of(t.saturating_sub(600) / 3600 * 3600);
+                // A round some minutes old, so every relay has it. Not a slot
+                // beacon round: the panel never stored it, so verifyBeacon does
+                // the full BLS check.
+                let r = clock.round_of(t.saturating_sub(600) / 3600 * 3600) + 1;
                 let checked = match src.sig(r).await {
                     Ok(sig) => chain
                         .panel()
@@ -750,7 +772,7 @@ async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<
                                 ),
                             );
                         }
-                        match a.out_of_tree(min, t) {
+                        match a.out_of_tree(min, sen, t) {
                             None => {
                                 line(true, "in the tree", "yes: the draw can pick you".into());
                             }

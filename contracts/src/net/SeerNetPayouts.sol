@@ -58,6 +58,7 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     uint8 internal constant C_WRONG = 2;
     uint8 internal constant C_MISSED = 3;
     uint8 internal constant C_REVERSED = 5;
+    uint8 internal constant C_LEAKED = 6;
 
     /// Position flags.
     uint8 public constant P_SEATED = 1; // holds or held a lock on the market
@@ -299,7 +300,7 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
                 p.seats = j.seats;
             } else if (j.result == C_MISSED) {
                 mo.collected += cut;
-            } else if (j.result == C_REVERSED) {
+            } else if (j.result == C_REVERSED || j.result == C_LEAKED) {
                 uint96 half = cut / 2;
                 mo.reward += half;
                 mo.collected += cut - half;
@@ -332,6 +333,11 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
             }
             uint256 strikes = j.strikes;
             if (r == C_MISSED || r == C_REVERSED || r == C_WRONG) ++strikes;
+            // A leak of a later commit by a reversed attested majority.
+            if (r == C_LEAKED && cut != 0) {
+                registry.tally(owner, false);
+                ++strikes;
+            }
             for (uint256 i; i < strikes; ++i) {
                 registry.strike(owner);
             }

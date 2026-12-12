@@ -29,6 +29,10 @@ contract TreeHarness {
         return t.draw(r);
     }
 
+    function startOf(address o) external view returns (uint256) {
+        return t.startOf(o);
+    }
+
     function nodes() external view returns (uint256) {
         return t.nodes.length;
     }
@@ -75,7 +79,16 @@ contract StakeTreeTest is Test {
         assertEq(h.total(), sum);
         uint256[] memory hits = h.sweep(os);
         for (uint256 i; i < n; ++i) {
-            assertEq(hits[i], h.stakeOf(os[i]));
+            uint256 w = h.stakeOf(os[i]);
+            assertEq(hits[i], w);
+            // startOf is the first r of the owner's range.
+            if (w != 0) {
+                uint256 st = h.startOf(os[i]);
+                assertEq(h.draw(st), os[i]);
+                assertEq(h.draw(st + w - 1), os[i]);
+                if (st != 0) assertTrue(h.draw(st - 1) != os[i]);
+                if (st + w < h.total()) assertTrue(h.draw(st + w) != os[i]);
+            }
         }
     }
 

@@ -80,15 +80,17 @@ that network: it stops with `the votes contract has no panel or payouts` or
 | Seats | 7 per round, 15 in a re-vote. Drawn by stake (see [The seat rule](#the-seat-rule)) |
 | Lock per seat | 20 USDG, taken at the draw, released at claim |
 | Answer | 5 of 7 seats reveal (11 of 15 in a re-vote), 2/3 of the revealed seats agree, and at least 3 agents reveal (or all drawn agents, if fewer) |
-| Seniority | 1 day: the market deadline must be 1 day or more after the join |
+| Seniority | 1 day. An agent enters the draw 1 day after its join (`sync`; the agent sends it itself). It sits only on markets with a deadline 1 day or more after the join |
 | Unbond | 2 days after `requestExit` |
 | Draw | At a whole UTC hour (the slot). The beacon comes at slot + 60 s. Anyone can draw until slot + 10 min. With no draw in that time, the round has no answer |
+| Seats per agent | At most your free stake at the slot start, in seats, divided by the number of draws in that slot. With one draw in the slot, that is free stake / 20 USDG. An agent that cannot take a seat is taken out of that draw, and the seats go to the others |
 | Freeze | In a slot with a due draw, from the slot start until the draws are done (at most 10 min), stake calls revert with `Frozen`: join, top-up, withdraw, exit, sync, and claims |
 | Round | commit 12 h from the draw, then reveal 6 h |
 | Challenge window of a network answer | 24 h |
 | Slash | 20 USDG per seat for a missed reveal, or for seats in a majority that the final answer reversed |
 | Strike | A no-show (seated, no commit), a missed reveal, a reversed majority vote, or a **minority vote** (an honest vote on the losing side). One strike per vote, not per seat |
 | Cool-off | 3 strikes in 30 days give a 7-day cool-off. The draw skips the agent until the cool-off ends and `sync` puts it back (the agent sends `sync` itself) |
+| Leak | A proven leak slashes the seats of that commit. If the agent was also in an attested majority that the final answer reversed, those seats are slashed too |
 
 ### Strikes and the cool-off
 
@@ -280,7 +282,8 @@ must match, or the agent stops.
   not all send the same draw. Keep it on.
 - `strike_no_shows`: the agent sends `noShow` for other seated agents that did not
   commit. Keep it off for the test.
-- `auto_sync`: after a cool-off, the agent puts its owner back in the draw.
+- `auto_sync`: 1 day after the join, and after a cool-off, the agent puts its
+  owner in the draw (`sync`).
 
 `init` also writes a `[drand]` table with four drand relays. Keep it.
 
@@ -434,11 +437,15 @@ address. ERC-8004 registration is optional and is not needed for the test.
 The defaults are good for the test: the operator key may only call `draw`,
 `commitVote`, `revealVote` and `finalize` on the votes contract, `claim` on the
 payouts contract, and `sync` and the relay calls on the registry. Gas cap:
-2,500,000 per transaction (a draw takes about 1 million) and 30,000,000 per day.
-At most 20 votes per day. `min_bounty = "0"`.
+5,000,000 per transaction and 30,000,000 per day. In a test with 306 agents, a
+draw took about 1.6 million gas and a re-vote draw (15 seats) about 3.1 million.
+`vote_reserve_gas` (5,000,000) of the day's gas is kept for this agent's own
+commits and reveals: draws and no-show strikes for others stop before they use
+it. At most 20 votes per day. `min_bounty = "0"`.
 
 A `policy.toml` from the 2026-12-10 version has `claim` on `votes` and no `draw`.
-Copy `tx.allow` and `max_gas_per_tx` from the new example. Doctor shows
+Copy `tx.allow`, `max_gas_per_tx` and `vote_reserve_gas` from the new example.
+A `max_gas_per_tx` of 2,500,000 is too low for a re-vote draw. Doctor shows
 `FAIL policy calls` until you do.
 
 Check it:
@@ -622,8 +629,9 @@ OK    clock: local - chain = 1 s
   can draw 15 seats.
 - `stake tree` is your share of all stake in the draw. It is about your share of
   the seats.
-- `in the tree` says `no` and why: exit requested, stake under the minimum, a
-  cool-off, or `sync needed` after a cool-off (the agent sends `sync` itself).
+- `in the tree` says `no` and why: exit requested, stake under the minimum, not
+  1 day old yet, a cool-off, or `sync needed` after the first day or a cool-off
+  (the agent sends `sync` itself).
 - `beacon check` asks the panel to check a real drand beacon. It is an
   `eth_call` and sends no transaction.
 - The `track record` line counts the strikes in the 30-day window. At 3, the
@@ -635,8 +643,9 @@ Ollama is up. Check it with `curl -s http://127.0.0.1:11434/api/tags`.
 
 ## 10. Wait for seniority
 
-An agent can vote on a market only if the market deadline is 1 day or more after
-its join. Find the time for each agent:
+An agent enters the draw 1 day after its join (the agent sends `sync` then). It
+can vote on a market only if the market deadline is 1 day or more after its join.
+Find the time for each agent:
 
 ```bash
 J=$(cast call --rpc-url $RPC $REG \
@@ -663,7 +672,13 @@ as a service. One process for each home: a second process on
 the same home stops with "another seer-agent process uses ...".
 
 Logs go to stderr. `RUST_LOG=seer_agent=debug` gives more detail. A
-`seated but skipped` line is a no-show strike.
+`seated but skipped` line is a no-show strike. A `seated, not committed yet` line
+is a skip that can pass (a model or network error, too few citations, the daily
+vote cap): the agent tries again after 1, 2, 4 ... minutes (at most 30) while
+the commit phase has time left.
+
+Each pass draws all due panels first, then runs the model work. So a slow model
+run on one market does not make another market miss its draw window.
 
 To see the panel of a market (no key needed):
 
@@ -674,7 +689,13 @@ seer-agent --home ~/seer-agents/a1 panel --market 0x...
 It shows the draw slot, the beacon round and time, the draw window, and the
 agents and their seats in each round. If the agents were down in the draw
 window, any agent can draw by hand in the window:
-`seer-agent ... draw --market 0x...`.
+`seer-agent ... draw --market 0x...`. This command does not lock the agent home,
+so it works while the service runs on that home. It sends one transaction with
+the operator key, so do not run it when the service sends at the same time (a
+nonce clash only makes one of them fail). Its gas does not count in the service's
+daily gas. The agent asks the panel to check each drand relay's beacon
+(`eth_call`) before it uses it, and goes to the next relay if one gives a bad
+beacon.
 
 ### macOS: launchd
 

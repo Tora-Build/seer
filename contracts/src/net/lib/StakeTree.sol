@@ -81,6 +81,19 @@ library StakeTree {
         return address(uint160(uint256(t.nodeToId[i])));
     }
 
+    /// @notice The sum of the weights before `owner`'s range in draw order (the
+    ///         lowest r that draws `owner`). `owner` must be in the tree.
+    function startOf(Tree storage t, address owner) internal view returns (uint256 s) {
+        uint256 i = t.idToNode[_id(owner)];
+        while (i != 0) {
+            uint256 p = (i - 1) / K;
+            for (uint256 j = K * p + 1; j < i; ++j) {
+                s += t.nodes[j];
+            }
+            i = p;
+        }
+    }
+
     /// @notice Sets the weight of `owner` (0 removes it).
     function set(Tree storage t, address owner, uint256 value) internal {
         bytes32 id = _id(owner);

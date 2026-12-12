@@ -11,7 +11,7 @@ interface ISeerNetPanel {
         uint64 drawnAt; // 0 = not drawn
         uint8 k; // seats asked for
         uint8 filled; // seats drawn
-        uint16 tries; // draws from the tree, refused ones included
+        uint16 tries; // draws from the tree, refused ones included (at most 4k)
     }
 
     event StakeSet(address indexed owner, uint256 weight, uint256 total);

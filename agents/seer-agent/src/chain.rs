@@ -221,22 +221,24 @@ pub struct AgentRec {
 }
 
 impl AgentRec {
-    /// The draw weight the registry would send now (its _weight rule).
-    pub fn due_weight(&self, min_stake: u128, now: u64) -> u128 {
+    /// The draw weight the registry would send now (its _weight rule): only once
+    /// the owner is `seniority` old.
+    pub fn due_weight(&self, min_stake: u128, seniority: u64, now: u64) -> u128 {
         if self.joined_at != 0
             && self.exit_at == 0
             && self.stake >= min_stake
             && now >= self.cool_until
+            && now >= self.joined_at.saturating_add(seniority)
         {
             self.stake
         } else {
             0
         }
     }
-    /// The tree weight is behind: a sync would put the owner back (after a
-    /// cool-off). Every other change syncs itself.
-    pub fn needs_sync(&self, min_stake: u128, now: u64) -> bool {
-        self.due_weight(min_stake, now) != self.weight
+    /// The tree weight is behind: a sync would put the owner in (once it is
+    /// `seniority` old, or after a cool-off). Every other change syncs itself.
+    pub fn needs_sync(&self, min_stake: u128, seniority: u64, now: u64) -> bool {
+        self.due_weight(min_stake, seniority, now) != self.weight
     }
     /// Free stake, in seats of `lock`.
     pub fn room(&self, lock: u128) -> u128 {
@@ -246,7 +248,7 @@ impl AgentRec {
             .unwrap_or(0)
     }
     /// Why the owner is not in the stake tree (None if it is).
-    pub fn out_of_tree(&self, min_stake: u128, now: u64) -> Option<String> {
+    pub fn out_of_tree(&self, min_stake: u128, seniority: u64, now: u64) -> Option<String> {
         if self.weight != 0 {
             return None;
         }
@@ -258,8 +260,13 @@ impl AgentRec {
             "stake is below MIN_STAKE".into()
         } else if now < self.cool_until {
             format!("cool-off until {}", crate::util::rfc3339(self.cool_until))
+        } else if now < self.joined_at.saturating_add(seniority) {
+            format!(
+                "too new: enters the draw at {}",
+                crate::util::rfc3339(self.joined_at.saturating_add(seniority))
+            )
         } else {
-            "cool-off ended: sync needed (registry.sync)".into()
+            "sync needed (registry.sync): seniority reached or cool-off ended".into()
         })
     }
 }
@@ -796,6 +803,7 @@ mod tests {
     #[test]
     fn agent_rec_rules() {
         let min = 100;
+        let sen = 50;
         let a = AgentRec {
             stake: 300,
             locked: 40,
@@ -804,17 +812,43 @@ mod tests {
             ..Default::default()
         };
         // Cooling: weight 0 is right, no sync.
-        assert!(!a.needs_sync(min, 499));
-        assert!(a.out_of_tree(min, 499).unwrap().contains("cool-off until"));
+        assert!(!a.needs_sync(min, sen, 499));
+        assert!(
+            a.out_of_tree(min, sen, 499)
+                .unwrap()
+                .contains("cool-off until")
+        );
         // Cool-off over, weight still 0: sync.
-        assert!(a.needs_sync(min, 500));
-        assert!(a.out_of_tree(min, 500).unwrap().contains("sync needed"));
+        assert!(a.needs_sync(min, sen, 500));
+        assert!(
+            a.out_of_tree(min, sen, 500)
+                .unwrap()
+                .contains("sync needed")
+        );
         let b = AgentRec { weight: 300, ..a };
-        assert!(!b.needs_sync(min, 500) && b.out_of_tree(min, 500).is_none());
+        assert!(!b.needs_sync(min, sen, 500) && b.out_of_tree(min, sen, 500).is_none());
         assert_eq!(a.room(20), 13);
         assert_eq!(a.room(0), 0);
         let c = AgentRec { exit_at: 9, ..a };
-        assert!(!c.needs_sync(min, 600));
-        assert_eq!(c.out_of_tree(min, 600).unwrap(), "exit requested");
+        assert!(!c.needs_sync(min, sen, 600));
+        assert_eq!(c.out_of_tree(min, sen, 600).unwrap(), "exit requested");
+        // New: no weight until seniority, then a sync puts it in.
+        let n = AgentRec {
+            joined_at: 1000,
+            cool_until: 0,
+            ..a
+        };
+        assert!(!n.needs_sync(min, sen, 1049));
+        assert!(
+            n.out_of_tree(min, sen, 1049)
+                .unwrap()
+                .contains("enters the draw")
+        );
+        assert!(n.needs_sync(min, sen, 1050));
+        assert!(
+            n.out_of_tree(min, sen, 1050)
+                .unwrap()
+                .contains("sync needed")
+        );
     }
 }

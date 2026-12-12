@@ -562,6 +562,15 @@ contract SeerAgentRegistryTest is RegistryBase {
     /// at or above MIN_STAKE, else 0. Each change goes to the panel.
     function test_hook_weightFollowsStake() public {
         _join(alice, MIN);
+        // Not in the tree until SENIORITY old, then sync puts it in.
+        assertEq(reg.weightOf(alice), 0);
+        reg.sync(alice);
+        assertEq(reg.weightOf(alice), 0);
+        vm.warp(block.timestamp + SENIORITY - 1);
+        reg.sync(alice);
+        assertEq(reg.weightOf(alice), 0);
+        vm.warp(block.timestamp + 1);
+        reg.sync(alice);
         assertEq(reg.weightOf(alice), MIN);
         assertEq(panel.stakeOf(alice), MIN);
         _fund(alice, 50e6);
@@ -601,6 +610,9 @@ contract SeerAgentRegistryTest is RegistryBase {
     function test_hook_coolOffAndSync() public {
         _join(alice, MIN);
         _join(bob, MIN);
+        vm.warp(block.timestamp + SENIORITY);
+        reg.sync(alice);
+        reg.sync(bob);
         for (uint256 i; i < LIMIT; ++i) {
             vm.prank(sA);
             reg.strike(alice);
@@ -630,6 +642,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         address[] memory s = new address[](1);
         s[0] = sA;
         r.bindSlashers(s, address(p));
+        vm.warp(block.timestamp + SENIORITY);
         r.sync(alice);
         assertEq(r.weightOf(alice), MIN);
         assertEq(p.stakeOf(alice), MIN);

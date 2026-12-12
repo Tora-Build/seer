@@ -112,22 +112,46 @@ contract SeerNetLens {
         );
     }
 
-    /// @notice Seats whose latest reveal is the final outcome (attested-majority
-    ///         seats that switched to it after a reversal are not counted once
-    ///         claimed). 0 if the adjudicator did not settle the market (not final,
-    ///         or a timeout).
-    function agreeing(address market) public view returns (uint256) {
-        IAdjudicator.MarketState memory st = adjudicator.getMarketState(market);
-        if (st.phase != 4) return 0;
-        uint8 o = st.outcome; // market 1 YES, 0 NO, 2 INVALID -> Outcome 1, 2, 3
-        return votes.netMarket(market).last[o == 1 ? 1 : o == 0 ? 2 : 3]
-            - payouts.moneyOf(market).minusSeats;
+    /// @notice Seats that won: each owner whose result is a win (its latest reveal
+    ///         is the final outcome, and it is not an attested-majority owner that
+    ///         the final outcome reversed), with the seats of that vote. It does
+    ///         not depend on the claims. 0 if the adjudicator did not settle the
+    ///         market (not final, or a timeout), or a round is still open.
+    function agreeing(address market) public view returns (uint256 seats) {
+        (seats,) = _agreeing(market);
+    }
+
+    /// @notice Distinct owners that won (see agreeing). One owner can hold many
+    ///         seats, so read this to know how many agents agree.
+    function agreeingOwners(address market) external view returns (uint256 owners) {
+        (, owners) = _agreeing(market);
+    }
+
+    function _agreeing(address market)
+        internal
+        view
+        returns (uint256 seats, uint256 owners)
+    {
+        if (adjudicator.getMarketState(market).phase != 4) return (0, 0);
+        address[] memory vs = votes.votersOf(market);
+        uint8 win = 1; // SeerNetVotes C_WIN
+        for (uint256 i; i < vs.length; ++i) {
+            try votes.resultOf(market, vs[i]) returns (uint8, uint8 r) {
+                if (r == win) {
+                    seats += votes.voteOf(market, vs[i]).seats;
+                    ++owners;
+                }
+            } catch {
+                return (0, 0);
+            }
+        }
     }
 
     /// @notice Reality.eth getFinalAnswerIfMatches shape. Reverts unless final, the
-    ///         question matches, and at least minQuorum seats (with at least
-    ///         minStakeLocked locked in all: seats * LOCK) revealed the final
-    ///         outcome.
+    ///         question matches, and at least minQuorum winning SEATS (with at
+    ///         least minStakeLocked locked in all: seats * LOCK) revealed the final
+    ///         outcome. minQuorum counts seats, not agents: one owner can hold
+    ///         several seats. Read agreeingOwners for the number of agents.
     function getFinalAnswerIfMatches(
         address market,
         bytes32 questionHash,

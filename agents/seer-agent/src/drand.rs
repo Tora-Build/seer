@@ -154,6 +154,9 @@ pub fn parse_beacon(v: &serde_json::Value, round: u64) -> Result<Beacon> {
     })
 }
 
+/// Fixed EIP-2537 signatures by round (tests).
+pub type FixedMap = Arc<Mutex<HashMap<u64, Vec<u8>>>>;
+
 /// Where the agent gets beacons.
 #[derive(Clone)]
 pub enum BeaconSource {
@@ -163,7 +166,9 @@ pub enum BeaconSource {
         timeout: Duration,
     },
     /// Fixed EIP-2537 signatures by round (tests with a local test key).
-    Fixed(Arc<Mutex<HashMap<u64, Vec<u8>>>>),
+    Fixed(FixedMap),
+    /// Several fixed sources, tried in order like relays (tests of a bad relay).
+    FixedList(Vec<FixedMap>),
 }
 
 impl std::fmt::Debug for BeaconSource {
@@ -171,6 +176,7 @@ impl std::fmt::Debug for BeaconSource {
         match self {
             Self::Http { urls, .. } => write!(f, "Http({urls:?})"),
             Self::Fixed(_) => write!(f, "Fixed"),
+            Self::FixedList(l) => write!(f, "FixedList({})", l.len()),
         }
     }
 }
@@ -183,27 +189,55 @@ impl BeaconSource {
         }
     }
 
-    /// The EIP-2537 signature of a quicknet round.
+    /// The EIP-2537 signature of a quicknet round, from the first relay that
+    /// gives one. The BLS check is not done here (see `sig_from`).
     pub async fn sig(&self, round: u64) -> Result<Vec<u8>> {
+        self.sig_from(round, 0).await.map(|(s, _)| s)
+    }
+
+    /// The signature of a quicknet round from the first relay at index `start` or
+    /// later that gives one, and that relay's index. A caller that finds the
+    /// signature bad (the on-chain BLS check) asks again from index + 1.
+    pub async fn sig_from(&self, round: u64, start: usize) -> Result<(Vec<u8>, usize)> {
         match self {
-            Self::Fixed(m) => m
-                .lock()
-                .map_err(|_| anyhow!("beacon map lock"))?
-                .get(&round)
-                .cloned()
-                .with_context(|| format!("no fixed beacon for round {round}")),
+            Self::Fixed(m) => {
+                ensure!(start == 0, "no other fixed beacon for round {round}");
+                let s = m
+                    .lock()
+                    .map_err(|_| anyhow!("beacon map lock"))?
+                    .get(&round)
+                    .cloned()
+                    .with_context(|| format!("no fixed beacon for round {round}"))?;
+                Ok((s, 0))
+            }
+            Self::FixedList(list) => {
+                for (i, m) in list.iter().enumerate().skip(start) {
+                    let got = m
+                        .lock()
+                        .map_err(|_| anyhow!("beacon map lock"))?
+                        .get(&round)
+                        .cloned();
+                    if let Some(s) = got {
+                        return Ok((s, i));
+                    }
+                }
+                bail!("no fixed source from {start} has round {round}")
+            }
             Self::Http { urls, timeout } => {
                 let c = client(*timeout)?;
                 let mut errs = Vec::new();
-                for u in urls {
+                for (i, u) in urls.iter().enumerate().skip(start) {
                     let url = format!("{}/{QUICKNET_HASH}/public/{round}", u.trim_end_matches('/'));
                     match get_json(&c, &url)
                         .await
                         .and_then(|v| parse_beacon(&v, round))
                     {
-                        Ok(b) => return Ok(b.sig),
+                        Ok(b) => return Ok((b.sig, i)),
                         Err(e) => errs.push(format!("{u}: {e:#}")),
                     }
+                }
+                if errs.is_empty() {
+                    bail!("no other drand relay for round {round}");
                 }
                 bail!("no drand relay gave round {round}: {}", errs.join("; "))
             }

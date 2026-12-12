@@ -12,7 +12,7 @@ use crate::evidence::{self, Citation, Evidence, Inference};
 use crate::hashes::{self, NO, YES, outcome_name};
 use crate::outbox::{self, ChainVote, Entry, Next, Outbox, Stage};
 use crate::pipeline::{self, Decision, Fetcher, Question, Settings};
-use crate::policy::{MarketFacts, Policy};
+use crate::policy::{MarketFacts, Policy, Usage};
 use crate::runner::Runner;
 use crate::store::{MarketMeta, Store};
 use crate::util::{day, rfc3339, write_atomic};
@@ -44,6 +44,37 @@ pub struct Report {
     pub errors: Vec<(Address, String)>,
 }
 
+/// Why the agent did not commit in a round. `retry` is true when the reason can
+/// pass (a model or runner error, too few citations fetched, the daily vote cap):
+/// a seated agent then tries again on a later tick, because no commit gives a
+/// no-show strike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skip {
+    pub why: String,
+    pub retry: bool,
+}
+
+impl Skip {
+    fn last(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            retry: false,
+        }
+    }
+    fn again(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            retry: true,
+        }
+    }
+}
+
+/// Wait before the next try of a seated skip that can pass: 1, 2, 4 ... minutes,
+/// at most 30 minutes.
+pub fn retry_wait(tries: u32) -> u64 {
+    (60u64 << tries.min(5)).min(1800)
+}
+
 pub struct Agent {
     pub cfg: Config,
     pub home: PathBuf,
@@ -57,11 +88,15 @@ pub struct Agent {
     pub operator: Address,
     /// Where draw beacons come from (drand relays; tests set fixed ones).
     pub beacons: BeaconSource,
-    /// Beacons fetched so far (round -> EIP-2537 signature).
+    /// Beacons that the panel accepted (round -> EIP-2537 signature).
     beacon_cache: HashMap<u64, Vec<u8>>,
+    /// Seated skips to try again: (market, round) -> (tries, next try time).
+    retry_at: HashMap<(Address, u8), (u32, u64)>,
     /// Registry LOCK (one seat) and MIN_STAKE.
     pub lock: u128,
     pub min_stake: u128,
+    /// Registry SENIORITY (seconds from the join to the stake tree).
+    pub seniority: u64,
     /// The single-instance lock of `home` (held while the agent lives).
     _lock: std::fs::File,
 }
@@ -99,6 +134,7 @@ impl Agent {
         let reg = chain.registry();
         let seat = reg.LOCK().call().await?.to::<u128>();
         let min_stake = reg.MIN_STAKE().call().await?.to::<u128>();
+        let seniority = reg.SENIORITY().call().await?;
         // bind_net filled panel and payouts; the policy checks use them.
         let cfg = chain.cfg.clone();
         let beacons = BeaconSource::http(&cfg.drand.urls, cfg.drand.timeout_secs);
@@ -106,8 +142,10 @@ impl Agent {
             _lock: lock,
             beacons,
             beacon_cache: HashMap::new(),
+            retry_at: HashMap::new(),
             lock: seat,
             min_stake,
+            seniority,
             outbox: Outbox::open_masked(&home.join("outbox"), mask)?,
             store: Store::open(home)?,
             home: home.to_path_buf(),
@@ -205,7 +243,6 @@ impl Agent {
             tracing::warn!("sync: {e:#}");
         }
 
-        // 3. Each market: a new vote, finalize, claim. Each has a time limit.
         let markets: Vec<Address> = self
             .store
             .state
@@ -214,6 +251,20 @@ impl Agent {
             .filter(|(_, m)| !m.done)
             .map(|(a, _)| *a)
             .collect();
+
+        // 3. Due draws of all markets first: a draw window is 10 minutes, and a
+        // slow model run on one market must not make another market miss it.
+        for &m in &markets {
+            match tokio::time::timeout(STEP_TIMEOUT, self.draw_step(m, &mut rep)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(market = %m, "draw: {e:#}"),
+                Err(_) => {
+                    tracing::warn!(market = %m, "draw step took longer than {STEP_TIMEOUT:?}")
+                }
+            }
+        }
+
+        // 4. Each market: a new vote, finalize, claim. Each has a time limit.
         let limit = STEP_TIMEOUT + Duration::from_secs(5 * self.cfg.runner.timeout_secs.max(10));
         for m in markets {
             match tokio::time::timeout(limit, self.market(m, latest, frozen, &mut rep)).await {
@@ -372,6 +423,17 @@ impl Agent {
         Ok(())
     }
 
+    /// Draws the panel of one market if its draw is due.
+    async fn draw_step(&mut self, m: Address, rep: &mut Report) -> Result<()> {
+        let nm = self.chain.net_market(m).await?;
+        if !nm.voting() || nm.drawn() || nm.draw_at == 0 {
+            return Ok(());
+        }
+        let now = self.chain.chain_time().await?;
+        self.maybe_draw(m, &nm, now, rep).await?;
+        Ok(())
+    }
+
     async fn market(
         &mut self,
         m: Address,
@@ -402,26 +464,48 @@ impl Agent {
                 .get(&m)
                 .cloned()
                 .context("unknown market")?;
-            if !meta.skipped.contains_key(&nm.round) {
+            let key = (m, nm.round);
+            let due = self.retry_at.get(&key).is_none_or(|(_, t)| now >= *t);
+            if !meta.skipped.contains_key(&nm.round) && due {
                 match self
                     .new_vote(m, &meta, &nm, &vote, st.deadline, now, latest)
                     .await?
                 {
-                    Ok(()) => rep.committed.push((m, nm.round)),
-                    Err(why) => {
-                        if vote.seated_in(nm.round) {
+                    Ok(()) => {
+                        self.retry_at.remove(&key);
+                        rep.committed.push((m, nm.round));
+                    }
+                    Err(skip) => {
+                        let why = skip.why;
+                        if vote.seated_in(nm.round) && skip.retry {
+                            // It can pass: try again later in the commit phase.
+                            let e = self.retry_at.entry(key).or_insert((0, 0));
+                            let wait = retry_wait(e.0);
+                            e.0 += 1;
+                            e.1 = now + wait;
                             tracing::warn!(
                                 market = %m,
                                 round = nm.round,
                                 seats = vote.drawn,
-                                "seated but skipped: {why}; no commit in this round gives a no-show strike"
+                                "seated, not committed yet: {why}; next try in {wait} s"
                             );
+                            rep.skipped.push((m, why));
                         } else {
-                            tracing::info!(market = %m, round = nm.round, "skip: {why}");
-                        }
-                        rep.skipped.push((m, why.clone()));
-                        if let Some(x) = self.store.state.markets.get_mut(&m) {
-                            x.skipped.insert(nm.round, why);
+                            if vote.seated_in(nm.round) {
+                                tracing::warn!(
+                                    market = %m,
+                                    round = nm.round,
+                                    seats = vote.drawn,
+                                    "seated but skipped: {why}; no commit in this round gives a no-show strike"
+                                );
+                            } else {
+                                tracing::info!(market = %m, round = nm.round, "skip: {why}");
+                            }
+                            self.retry_at.remove(&key);
+                            rep.skipped.push((m, why.clone()));
+                            if let Some(x) = self.store.state.markets.get_mut(&m) {
+                                x.skipped.insert(nm.round, why);
+                            }
                         }
                     }
                 }
@@ -550,8 +634,7 @@ impl Agent {
             })
     }
 
-    /// Sends votes.draw(market, sig) for beacon round `br`. The signature is empty
-    /// when the panel has this beacon already (another market of the slot).
+    /// Sends votes.draw(market, sig) for beacon round `br` (see `send_draw`).
     pub async fn relay_draw(
         &mut self,
         m: Address,
@@ -559,35 +642,20 @@ impl Agent {
         now: u64,
         rep: &mut Report,
     ) -> Result<B256> {
-        let have = chain::retry("panel.beacon", 6, || async {
-            Ok(self.chain.panel().beacon(br).call().await?)
-        })
-        .await?;
-        let sig = if have != B256::ZERO {
-            Bytes::new()
-        } else if let Some(s) = self.beacon_cache.get(&br) {
-            Bytes::from(s.clone())
-        } else {
-            let s = self.beacons.sig(br).await?;
-            if self.beacon_cache.len() > 64 {
-                self.beacon_cache.clear();
-            }
-            self.beacon_cache.insert(br, s.clone());
-            Bytes::from(s)
-        };
-        let call = SeerNetVotes::drawCall { market: m, sig };
-        self.chain
-            .simulate(self.cfg.votes, &call)
-            .await
-            .context("draw simulation")?;
         let mut u = self.store.state.usage.for_day(day(now));
-        let r = self
-            .chain
-            .send(&self.policy, &mut u, self.cfg.votes, call)
-            .await;
+        let r = send_draw(
+            &self.chain,
+            &self.policy,
+            &mut u,
+            &self.beacons,
+            &mut self.beacon_cache,
+            self.cfg.votes,
+            m,
+            br,
+        )
+        .await;
         self.store.state.usage = u;
         let tx = r?;
-        tracing::info!(market = %m, beacon_round = br, %tx, "panel drawn");
         rep.drawn.push(m);
         Ok(tx)
     }
@@ -661,7 +729,7 @@ impl Agent {
     async fn sync_owner(&mut self, rep: &mut Report) -> Result<()> {
         let now = self.chain.chain_time().await?;
         let a = self.chain.agent_rec(self.owner).await?;
-        if !a.needs_sync(self.min_stake, now) {
+        if !a.needs_sync(self.min_stake, self.seniority, now) {
             return Ok(());
         }
         let call = SeerAgentRegistry::syncCall { owner: self.owner };
@@ -681,7 +749,7 @@ impl Agent {
         Ok(())
     }
 
-    /// Runs the pipeline and commits. Ok(Err(reason)) means skip.
+    /// Runs the pipeline and commits. Ok(Err(skip)) means no commit now.
     #[allow(clippy::too_many_arguments)]
     async fn new_vote(
         &mut self,
@@ -692,27 +760,29 @@ impl Agent {
         deadline: u64,
         now: u64,
         latest: u64,
-    ) -> Result<std::result::Result<(), String>> {
+    ) -> Result<std::result::Result<(), Skip>> {
         if !vote.seated_in(nm.round) {
-            return Ok(Err(format!(
+            return Ok(Err(Skip::last(format!(
                 "not seated in round {} ({} seats, {} agents drawn)",
                 nm.round, nm.filled, nm.agents_drawn
-            )));
+            ))));
         }
         let left = (nm.round_start + chain::COMMIT_PHASE).saturating_sub(now);
         if left < self.cfg.min_commit_left_secs {
-            return Ok(Err(format!("only {left} s left in the commit phase")));
+            return Ok(Err(Skip::last(format!(
+                "only {left} s left in the commit phase"
+            ))));
         }
         if vote.flags & F_SLASHED != 0 {
-            return Ok(Err("barred from this market (leak)".into()));
+            return Ok(Err(Skip::last("barred from this market (leak)")));
         }
         if vote.flags & F_COMMITTED != 0 && vote.flags & F_REVEALED == 0 && vote.round < nm.round {
-            return Ok(Err("missed a reveal on this market".into()));
+            return Ok(Err(Skip::last("missed a reveal on this market")));
         }
         if keccak256(&meta.question) != nm.question_hash {
-            return Ok(Err(
-                "question bytes do not match the market's question hash".into(),
-            ));
+            return Ok(Err(Skip::last(
+                "question bytes do not match the market's question hash",
+            )));
         }
         let text = String::from_utf8_lossy(&meta.question).into_owned();
         let usage = self.store.state.usage.for_day(day(now));
@@ -725,7 +795,14 @@ impl Agent {
             usage,
         );
         if !why.is_empty() {
-            return Ok(Err(format!("policy: {}", why.join("; "))));
+            // Only the daily vote cap passes by itself (at the next UTC day).
+            let cap = why.iter().all(|w| w.starts_with("max_votes_per_day"));
+            let text = format!("policy: {}", why.join("; "));
+            return Ok(Err(if cap {
+                Skip::again(text)
+            } else {
+                Skip::last(text)
+            }));
         }
 
         let q = Question {
@@ -746,7 +823,9 @@ impl Agent {
         };
         let a = match pipeline::decide(&self.runner, &q, &settings).await {
             Decision::Vote(a) => a,
-            Decision::Skip(why) => return Ok(Err(why)),
+            // A model, runner or network error, or an unsure answer: another run
+            // can give a vote.
+            Decision::Skip(why) => return Ok(Err(Skip::again(why))),
         };
 
         // Hash each cited page ourselves. Drop the ones we cannot get. The URLs come
@@ -782,11 +861,11 @@ impl Agent {
         if (a.outcome == YES || a.outcome == NO)
             && citations.len() < self.cfg.pipeline.min_citations
         {
-            return Ok(Err(format!(
+            return Ok(Err(Skip::again(format!(
                 "{} citations could be fetched, {} needed",
                 citations.len(),
                 self.cfg.pipeline.min_citations
-            )));
+            ))));
         }
 
         let ev = Evidence {
@@ -1032,6 +1111,80 @@ impl Agent {
         }
         anyhow::bail!("no Claimed log")
     }
+}
+
+/// A beacon signature for round `br` that the panel accepts: each relay's answer
+/// is checked with an eth_call of panel.verifyBeacon (the on-chain BLS check, no
+/// transaction). A relay that gives a bad signature is passed over, and the next
+/// relay is asked.
+pub async fn verified_beacon(chain: &Chain, beacons: &BeaconSource, br: u64) -> Result<Vec<u8>> {
+    let mut start = 0;
+    let mut bad = Vec::new();
+    loop {
+        let (sig, i) = match beacons.sig_from(br, start).await {
+            Ok(x) => x,
+            Err(e) if bad.is_empty() => return Err(e),
+            Err(e) => anyhow::bail!("{e:#}; bad signatures: {}", bad.join("; ")),
+        };
+        match chain
+            .panel()
+            .verifyBeacon(br, Bytes::from(sig.clone()))
+            .call()
+            .await
+        {
+            Ok(_) => return Ok(sig),
+            Err(e) => {
+                tracing::warn!(
+                    beacon_round = br,
+                    relay = i,
+                    "beacon refused by the panel: {e}"
+                );
+                bad.push(format!("relay {i}: {e}"));
+                start = i + 1;
+            }
+        }
+    }
+}
+
+/// Sends votes.draw(market, sig) for beacon round `br`. The signature is empty
+/// when the panel has this beacon already (another market of the slot). Only a
+/// signature that the panel accepted goes in `cache`. It needs no agent home, so
+/// the `draw` command can run while the service runs.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_draw(
+    chain: &Chain,
+    policy: &Policy,
+    usage: &mut Usage,
+    beacons: &BeaconSource,
+    cache: &mut HashMap<u64, Vec<u8>>,
+    votes: Address,
+    m: Address,
+    br: u64,
+) -> Result<B256> {
+    let have = chain::retry("panel.beacon", 6, || async {
+        Ok(chain.panel().beacon(br).call().await?)
+    })
+    .await?;
+    let sig = if have != B256::ZERO {
+        Bytes::new()
+    } else if let Some(s) = cache.get(&br) {
+        Bytes::from(s.clone())
+    } else {
+        let s = verified_beacon(chain, beacons, br).await?;
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(br, s.clone());
+        Bytes::from(s)
+    };
+    let call = SeerNetVotes::drawCall { market: m, sig };
+    chain
+        .simulate(votes, &call)
+        .await
+        .context("draw simulation")?;
+    let tx = chain.send(policy, usage, votes, call).await?;
+    tracing::info!(market = %m, beacon_round = br, %tx, "panel drawn");
+    Ok(tx)
 }
 
 /// Name of a claim result code (SeerNetVotes C_*).

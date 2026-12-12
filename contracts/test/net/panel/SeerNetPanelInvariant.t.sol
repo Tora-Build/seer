@@ -137,9 +137,11 @@ contract SeerNetPanelInvariantTest is PanelBase {
         uint256 n = handler.count();
         for (uint256 i; i < n; ++i) {
             address o = handler.owners(i);
-            (uint96 stake,,,,, uint96 w,,,) = reg.agents(o);
+            (uint96 stake,, uint64 joinedAt,,, uint96 w,,,) = reg.agents(o);
             assertEq(panel.stakeOf(o), w);
             assertTrue(w == 0 || w == stake);
+            // Weight only once SENIORITY old.
+            assertTrue(w == 0 || uint256(joinedAt) + SENIORITY <= block.timestamp);
             sum += w;
         }
         assertEq(panel.total(), sum);

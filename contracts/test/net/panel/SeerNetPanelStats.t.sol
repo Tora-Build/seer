@@ -24,6 +24,8 @@ contract SeerNetPanelStatsTest is PanelBase {
         returns (uint256[] memory c)
     {
         c = new uint256[](n);
+        vm.warp(SLOT - 1 hours);
+        _syncAll(); // senior: into the tree
         bytes memory sig = _beacon(SLOT);
         for (uint256 d; d < draws; ++d) {
             address mk = address(uint160(0x7000 + d));
@@ -87,8 +89,8 @@ contract SeerNetPanelStatsTest is PanelBase {
             agents.push(_agent(i));
             _join(agents[i], uint96(w[i] * 100e6));
         }
-        assertEq(panel.total(), W * 100e6);
         uint256[] memory c = _count(4, 16, 250);
+        assertEq(panel.total(), W * 100e6);
         for (uint256 i; i < 4; ++i) {
             _within(c[i], 4000, w[i], W, 5);
         }

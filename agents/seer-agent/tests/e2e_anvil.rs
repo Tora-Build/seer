@@ -187,6 +187,55 @@ fn mock_runner(outcome: &'static str) -> Runner {
     })
 }
 
+/// A mock runner whose first call fails (a runner error, as a model time-out
+/// gives); then it answers like mock_runner.
+fn flaky_runner(outcome: &'static str) -> Runner {
+    let failed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let Runner::Mock(ok) = mock_runner(outcome) else {
+        unreachable!()
+    };
+    Runner::mock(move |prompt: &str| {
+        if !failed.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            "not json: the model timed out".into()
+        } else {
+            ok(prompt)
+        }
+    })
+}
+
+/// One blocking JSON-RPC call to anvil (for a mock runner, which is not async).
+fn rpc_blocking(endpoint: &str, method: &str, params: &str) {
+    use std::io::{Read, Write};
+    let host = endpoint.trim_start_matches("http://").trim_end_matches('/');
+    let body = format!(r#"{{"jsonrpc":"2.0","id":1,"method":"{method}","params":{params}}}"#);
+    let mut c = std::net::TcpStream::connect(host).unwrap();
+    write!(
+        c,
+        "POST / HTTP/1.1\r\nHost: {host}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len()
+    )
+    .unwrap();
+    let mut out = String::new();
+    c.read_to_string(&mut out).unwrap();
+    assert!(out.contains("\"result\""), "{method}: {out}");
+}
+
+/// A mock runner whose first call takes `secs` of chain time (a slow model run):
+/// it moves anvil's clock, then answers like mock_runner.
+fn slow_runner(outcome: &'static str, endpoint: String, secs: u64) -> Runner {
+    let done = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let Runner::Mock(ok) = mock_runner(outcome) else {
+        unreachable!()
+    };
+    Runner::mock(move |prompt: &str| {
+        if !done.swap(true, std::sync::atomic::Ordering::SeqCst) {
+            rpc_blocking(&endpoint, "evm_increaseTime", &format!("[{secs}]"));
+            rpc_blocking(&endpoint, "evm_mine", "[]");
+        }
+        ok(prompt)
+    })
+}
+
 /// Ticks each agent once, in order. Fails on any tick error.
 async fn tick_all(agents: &mut [Agent]) -> Vec<Report> {
     let mut out = Vec::new();
@@ -393,7 +442,8 @@ async fn e2e_draw_commit_reveal_finalize_claim() {
     }
     let pan = SeerNetPanel::new(panel, &p);
     let total: u128 = stakes.iter().sum();
-    assert_eq!(pan.total().call().await.unwrap(), U256::from(total));
+    // New owners are not in the stake tree until they are SENIORITY old.
+    assert_eq!(pan.total().call().await.unwrap(), U256::ZERO);
 
     // Two markets with the same deadline (the same draw slot); the deployer acts
     // as the market factory.
@@ -541,7 +591,14 @@ async fn e2e_draw_commit_reveal_finalize_claim() {
     for r in tick_all(&mut agents).await {
         assert_eq!(r.found, markets);
         assert!(r.drawn.is_empty() && r.committed.is_empty());
+        assert!(!r.synced, "not SENIORITY old yet");
     }
+    // One day later each agent puts its owner in the stake tree (sync).
+    warp(&p, DAY).await;
+    for r in tick_all(&mut agents).await {
+        assert!(r.synced, "the agent syncs its owner after SENIORITY");
+    }
+    assert_eq!(pan.total().call().await.unwrap(), U256::from(total));
     let nm = agents[0].chain.net_market(ma).await.unwrap();
     let slot = nm.draw_at;
     assert_eq!(slot, deadline.div_ceil(3600) * 3600);
@@ -589,13 +646,30 @@ async fn e2e_draw_commit_reveal_finalize_claim() {
     let sig = test_beacon(&p, br).await;
     beacons.lock().unwrap().insert(br, sig);
     warp_to(&p, bt + 300).await;
+    // Agent 3 ticks first. Its first model run takes 5 minutes of chain time, so
+    // the draw window (slot + 10 min) ends during it. It draws both panels before
+    // any model work, so no market misses its draw.
+    agents[3].runner = slow_runner("YES", anvil.endpoint(), 300);
+    // Agent 3's first "relay" gives a bad signature (another round's beacon): the
+    // panel refuses it (eth_call of verifyBeacon), and the agent uses the next one.
+    let wrong = test_beacon(&p, br + 1).await;
+    let bad: Arc<Mutex<HashMap<u64, Vec<u8>>>> = Default::default();
+    bad.lock().unwrap().insert(br, wrong);
+    agents[3].beacons = BeaconSource::FixedList(vec![bad, beacons.clone()]);
+    let r3 = agents[3].tick().await.unwrap();
+    assert!(r3.errors.is_empty(), "errors {:?}", r3.errors);
+    assert_eq!(
+        r3.drawn.iter().collect::<BTreeSet<_>>(),
+        markets.iter().collect::<BTreeSet<_>>(),
+        "agent 3 draws both before its slow model run"
+    );
+    assert!(
+        chain_now(&p).await >= slot + 600,
+        "the slow run passed the draw window"
+    );
     let r0 = agents[0].tick().await.unwrap();
     assert!(r0.errors.is_empty(), "errors {:?}", r0.errors);
-    assert_eq!(
-        r0.drawn.iter().collect::<BTreeSet<_>>(),
-        markets.iter().collect::<BTreeSet<_>>(),
-        "agent 0 draws both"
-    );
+    assert!(r0.drawn.is_empty(), "the panels are drawn already");
     assert!(
         !pan.frozen().call().await.unwrap(),
         "freeze ends after the draws"
@@ -629,25 +703,37 @@ async fn e2e_draw_commit_reveal_finalize_claim() {
         assert_eq!(held, U96::from(want));
     }
 
-    // One seated owner of market B (not agent 0) skips it by policy: a no-show.
-    let absent = (1..4)
+    // One seated owner of market B (agent 1 or 2) skips it by policy: a no-show.
+    let absent = (1..3)
         .filter(|i| seats_of(mb, owners[*i]) > 0)
         .min_by_key(|i| seats_of(mb, owners[*i]));
     if let Some(i) = absent {
         agents[i].policy.votes.markets = vec![ma];
     } else {
-        eprintln!("no seated owner of B among agents 1..3: no-show path not run");
+        eprintln!("no seated owner of B among agents 1..2: no-show path not run");
+    }
+
+    // One seated owner of market A has a model error on its first try: it is not
+    // stored as a skip, and the agent tries again (no no-show strike). The error
+    // hits the first seated market that agent reaches (A or B).
+    let flaky = (1..3).find(|i| seats_of(ma, owners[*i]) > 0 && absent != Some(*i));
+    if let Some(i) = flaky {
+        agents[i].runner = flaky_runner("YES");
+    } else {
+        eprintln!("no seated owner of A among agents 1..2: retry path not run");
     }
 
     // The others tick: commit only where seated; "not seated" elsewhere.
     let mut reps = vec![r0];
-    for a in agents[1..].iter_mut() {
+    for a in agents[1..3].iter_mut() {
         let r = a.tick().await.unwrap();
         assert!(r.errors.is_empty(), "errors {:?}", r.errors);
         assert!(r.drawn.is_empty(), "the panels are drawn already");
         reps.push(r);
     }
+    reps.push(r3);
     let mut committed: Vec<BTreeSet<Address>> = vec![BTreeSet::new(); 4];
+    let mut retry_m: Option<Address> = None;
     for (i, r) in reps.iter().enumerate() {
         for m in &markets {
             let seated = seats_of(*m, owners[i]) > 0;
@@ -661,6 +747,20 @@ async fn e2e_draw_commit_reveal_finalize_claim() {
                 assert!(!did && skip.as_deref().is_some_and(|w| w.starts_with("not seated")));
             } else if absent == Some(i) && *m == mb {
                 assert!(!did && skip.as_deref().is_some_and(|w| w.starts_with("policy")));
+            } else if flaky == Some(i) && !did && retry_m.is_none() {
+                // Its first model run (on the first seated market it reached)
+                // failed.
+                assert!(
+                    skip.as_deref()
+                        .is_some_and(|w| w.starts_with("pipeline error")),
+                    "skip {skip:?}"
+                );
+                assert!(
+                    !agents[i].store.state.markets[m].skipped.contains_key(&0),
+                    "a seated skip that can pass is not stored"
+                );
+                retry_m = Some(*m);
+                committed[i].insert(*m);
             } else {
                 assert!(did, "agent {i} seated on {m}: skipped {skip:?}");
                 committed[i].insert(*m);
@@ -671,6 +771,23 @@ async fn e2e_draw_commit_reveal_finalize_claim() {
                 seer_agent::evidence::load_checked(&ev, e.evidence_hash).unwrap();
             }
         }
+    }
+    // The flaky agent tries again after its wait (1 minute) and commits.
+    if let Some(i) = flaky {
+        let rm = retry_m.expect("the flaky agent skipped one market");
+        let r = agents[i].tick().await.unwrap();
+        assert!(
+            !r.committed.contains(&(rm, 0)),
+            "it waits before the next try"
+        );
+        warp(&p, seer_agent::run::retry_wait(0) + 1).await;
+        let r = agents[i].tick().await.unwrap();
+        assert!(r.errors.is_empty(), "errors {:?}", r.errors);
+        assert!(
+            r.committed.contains(&(rm, 0)),
+            "retry commits: {:?}",
+            r.skipped
+        );
     }
     // A second pass in the same phase never commits again.
     for r in tick_all(&mut agents).await {

@@ -665,8 +665,12 @@ contract SeerNetVotes is ReentrancyGuard {
             && v.round >= n.base;
         uint8 due = v.seated & ~(v.committed | v.struck) & _counted(market, n);
         v.struck |= due;
-        while (due != 0) {
-            j.strikes += due & 1;
+        // The same event as noShow, so a feed sees every no-show strike.
+        for (uint8 r; due != 0; ++r) {
+            if (due & 1 != 0) {
+                ++j.strikes;
+                emit ISeerNet.NoShow(market, owner, r);
+            }
             due >>= 1;
         }
     }
@@ -691,7 +695,8 @@ contract SeerNetVotes is ReentrancyGuard {
 
     /// @dev Result of one owner's vote against the final outcome `fin` (C_*), and
     ///      the seats to slash. The first row that matches wins:
-    ///       1 a leak: C_LEAKED (slashed at the report);
+    ///       1 a leak: C_LEAKED (slashed at the report), plus the attested
+    ///         majority seats if F reversed that majority;
     ///       2 latest commit not revealed: C_MISSED, its seats (plus the attested
     ///         majority seats, if F reversed that majority);
     ///       3 attested majority, no veto, F differs: C_REVERSED, the majority seats;
@@ -709,11 +714,13 @@ contract SeerNetVotes is ReentrancyGuard {
         uint8 fin
     ) internal view returns (uint8, uint8) {
         uint8 f = v.flags;
-        if (f & F_SLASHED != 0) return (C_LEAKED, 0);
         if (v.seated == 0) return (C_PAYOUT, 0);
         uint8 a = fin == 0 ? 0 : _netAnswer(market);
         // In the attested majority, and F reversed it: a later vote does not help.
         bool majOut = f & F_MAJORITY != 0 && fin != 0 && a != 3 && fin != n.netOutcome;
+        // A leak was slashed at the report. A leak of a later commit never undoes
+        // the attested-majority seats.
+        if (f & F_SLASHED != 0) return (C_LEAKED, majOut ? v.majSeats : 0);
         if (f & F_COMMITTED != 0) {
             if (f & F_REVEALED == 0) {
                 return (C_MISSED, v.seats + (majOut ? v.majSeats : 0));
