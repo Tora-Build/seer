@@ -27,7 +27,7 @@ pub struct TxPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Allow {
-    /// "votes", "registry" or an address.
+    /// "votes", "registry", "payouts", "panel" or an address.
     pub contract: String,
     pub functions: Vec<String>,
 }
@@ -112,6 +112,8 @@ impl Policy {
         match name {
             "votes" => Some(cfg.votes),
             "registry" => Some(cfg.registry),
+            "payouts" => cfg.payouts,
+            "panel" => cfg.panel,
             other => other.parse().ok(),
         }
     }
@@ -199,6 +201,7 @@ mod tests {
         let mut c = Config::starter();
         c.votes = Address::repeat_byte(1);
         c.registry = Address::repeat_byte(2);
+        c.payouts = Some(Address::repeat_byte(3));
         c
     }
 
@@ -231,7 +234,18 @@ mod tests {
             p.check_tx(&c, Address::repeat_byte(9), "commitVote", 1, u)
                 .is_err()
         );
-        assert!(p.check_tx(&c, c.votes, "commitVote", 2_000_000, u).is_err());
+        assert!(p.check_tx(&c, c.votes, "draw", 2_000_000, u).is_ok());
+        assert!(p.check_tx(&c, c.votes, "noShow", 200_000, u).is_err());
+        assert!(p.check_tx(&c, c.votes, "claim", 200_000, u).is_err());
+        let pay = c.payouts.unwrap();
+        assert!(p.check_tx(&c, pay, "claim", 200_000, u).is_ok());
+        assert!(p.check_tx(&c, pay, "reclaimBounty", 200_000, u).is_err());
+        assert!(p.check_tx(&c, c.registry, "sync", 200_000, u).is_ok());
+        // No payouts address known yet: a "payouts" rule allows nothing.
+        let mut c0 = c.clone();
+        c0.payouts = None;
+        assert!(p.check_tx(&c0, Address::ZERO, "claim", 200_000, u).is_err());
+        assert!(p.check_tx(&c, c.votes, "commitVote", 3_000_000, u).is_err());
         let full = Usage {
             day: 0,
             votes: 0,

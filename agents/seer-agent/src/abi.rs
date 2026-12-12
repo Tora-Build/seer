@@ -26,6 +26,20 @@ sol!(
     "abi/SeerNetAdjudicator.json"
 );
 
+sol!(
+    #[sol(rpc)]
+    #[derive(Debug)]
+    SeerNetPanel,
+    "abi/SeerNetPanel.json"
+);
+
+sol!(
+    #[sol(rpc)]
+    #[derive(Debug)]
+    SeerNetPayouts,
+    "abi/SeerNetPayouts.json"
+);
+
 sol! {
     #[sol(rpc)]
     interface IERC20 {

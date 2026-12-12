@@ -94,12 +94,22 @@ enum Cmd {
         #[arg(long)]
         once: bool,
     },
-    /// Claim payouts and release locks.
+    /// Claim payouts and release locks (on SeerNetPayouts).
     Claim {
         #[arg(long)]
         market: Option<Address>,
     },
-    /// Check RPC, chain id, key, stake, lock room, model CLI and clock.
+    /// Relay the drand beacon and draw the panel of a market now (in its draw window).
+    Draw {
+        #[arg(long)]
+        market: Address,
+    },
+    /// Print the draw state and the seats of each round of a market (no key needed).
+    Panel {
+        #[arg(long)]
+        market: Address,
+    },
+    /// Check RPC, chain id, key, stake tree, seat room, freeze, drand, model CLI and clock.
     Doctor,
     /// Policy tools.
     Policy {
@@ -395,6 +405,38 @@ async fn main() -> Result<()> {
                 println!("{m}: {s}");
             }
         }
+        Cmd::Draw { market } => {
+            let mut agent = agent(&home, pw).await?;
+            let nm = agent.chain.net_market(market).await?;
+            let t = agent.chain.chain_time().await?;
+            if !nm.voting() || nm.drawn() {
+                bail!(
+                    "no draw is due: round {} is drawn or no round runs",
+                    nm.round
+                );
+            }
+            let br = agent.chain.clock.round_of(nm.draw_at);
+            let bt = agent.chain.clock.time_of(br);
+            if t < bt || t >= nm.draw_ends() {
+                bail!(
+                    "the draw window is {} to {} (chain time {})",
+                    seer_agent::util::rfc3339(bt),
+                    seer_agent::util::rfc3339(nm.draw_ends()),
+                    seer_agent::util::rfc3339(t)
+                );
+            }
+            let mut rep = Default::default();
+            let tx = agent.relay_draw(market, br, t, &mut rep).await?;
+            println!("drawn in {tx} (beacon round {br})");
+            panel(&agent.chain, market).await?;
+        }
+        Cmd::Panel { market } => {
+            let cfg = Config::load(&home)?;
+            let mut chain = Chain::connect(&cfg, None).await?;
+            chain.check_chain_id().await?;
+            chain.bind_net().await?;
+            panel(&chain, market).await?;
+        }
         Cmd::Doctor => doctor(&home, pw).await?,
         Cmd::Policy {
             cmd: PolicyCmd::Simulate { market },
@@ -467,10 +509,69 @@ fn line(ok: bool, what: &str, detail: String) -> bool {
     ok
 }
 
+fn warn(what: &str, detail: String) {
+    println!("{:5} {what}: {detail}", "WARN");
+}
+
+/// Prints the draw state and the seats of each round of a market.
+async fn panel(chain: &Chain, market: Address) -> Result<()> {
+    use seer_agent::util::rfc3339;
+    let nm = chain.net_market(market).await?;
+    let t = chain.chain_time().await?;
+    let br = chain.clock.round_of(nm.draw_at);
+    let bt = chain.clock.time_of(br);
+    println!("market {market}: state {} round {}", nm.state, nm.round);
+    if nm.drawn() {
+        println!(
+            "round {}: drawn {}; {} of {} seats, {} agents; {} seats revealed by {} agents ({} needed)",
+            nm.round,
+            rfc3339(nm.drawn_at),
+            nm.filled,
+            nm.k,
+            nm.agents_drawn,
+            nm.revealed,
+            nm.revealers,
+            nm.min_seats()
+        );
+    } else if nm.voting() {
+        let when = if t < nm.draw_at {
+            "waiting for the slot"
+        } else if t < bt {
+            "frozen, waiting for the beacon"
+        } else if t < nm.draw_ends() {
+            "draw is due now"
+        } else {
+            "draw window missed: finalize ends the round"
+        };
+        println!(
+            "round {}: not drawn; slot {}, beacon round {br} at {}, window ends {} ({when})",
+            nm.round,
+            rfc3339(nm.draw_at),
+            rfc3339(bt),
+            rfc3339(nm.draw_ends())
+        );
+    }
+    for r in 0..=nm.round {
+        let (members, seats) = chain.panel_of(market, r).await?;
+        if members.is_empty() {
+            println!("round {r}: no panel");
+            continue;
+        }
+        println!("round {r}:");
+        for (o, n) in members.iter().zip(seats) {
+            println!("  {o} x{n}");
+        }
+    }
+    Ok(())
+}
+
 async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<()> {
+    use seer_agent::chain::{ROOM_SEATS, next_slot};
+    use seer_agent::util::{fmt_units6, rfc3339};
     let cfg = Config::load(home)?;
     let mut all = true;
-    all &= line(Policy::load(home).is_ok(), "policy.toml", "parsed".into());
+    let policy = Policy::load(home);
+    all &= line(policy.is_ok(), "policy.toml", "parsed".into());
     for (n, a) in [
         ("registry", cfg.registry),
         ("votes", cfg.votes),
@@ -479,7 +580,7 @@ async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<
     ] {
         all &= line(a != Address::ZERO, n, format!("{a}"));
     }
-    let chain = Chain::connect(&cfg, None).await?;
+    let mut chain = Chain::connect(&cfg, None).await?;
     match chain.check_chain_id().await {
         Ok(id) => line(true, "rpc", format!("{} chain {id}", cfg.rpc_url)),
         Err(e) => {
@@ -487,6 +588,98 @@ async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<
             bail!("doctor: RPC check failed");
         }
     };
+    let net = chain.bind_net().await;
+    all &= line(
+        net.is_ok(),
+        "panel and payouts",
+        match &net {
+            Ok(()) => format!(
+                "panel {}, payouts {}",
+                chain.cfg.panel.unwrap_or_default(),
+                chain.cfg.payouts.unwrap_or_default()
+            ),
+            Err(e) => format!("{e:#}"),
+        },
+    );
+    if let Ok(p) = &policy {
+        let u = Default::default();
+        let c = &chain.cfg;
+        let need = [
+            (c.votes, "draw"),
+            (c.votes, "commitVote"),
+            (c.votes, "revealVote"),
+            (c.payouts.unwrap_or_default(), "claim"),
+        ];
+        let miss: Vec<&str> = need
+            .iter()
+            .filter(|(to, f)| p.check_tx(c, *to, f, 1_000_000, u).is_err())
+            .map(|(_, f)| *f)
+            .collect();
+        all &= line(
+            miss.is_empty(),
+            "policy calls",
+            if miss.is_empty() {
+                "draw, commitVote, revealVote, payouts.claim allowed at 1M gas".into()
+            } else {
+                format!(
+                    "not allowed: {} (copy tx.allow from policy.example.toml)",
+                    miss.join(", ")
+                )
+            },
+        );
+    }
+    let t = chain.chain_time().await.unwrap_or(0);
+    // drand: a relay answers with quicknet, and the panel takes a recent beacon
+    // (eth_call of verifyBeacon: the on-chain BLS check, no transaction).
+    if net.is_ok() {
+        let src = seer_agent::drand::BeaconSource::http(&cfg.drand.urls, cfg.drand.timeout_secs);
+        let clock = chain.clock;
+        let ok = clock.genesis == seer_agent::drand::QUICKNET_GENESIS
+            && clock.period == seer_agent::drand::QUICKNET_PERIOD;
+        all &= line(
+            ok,
+            "panel clock",
+            format!("genesis {} period {} s", clock.genesis, clock.period),
+        );
+        match src.check_info().await {
+            Ok(u) => {
+                line(true, "drand", format!("{u} serves quicknet"));
+                // A round some minutes old, so every relay has it.
+                let r = clock.round_of(t.saturating_sub(600) / 3600 * 3600);
+                let checked = match src.sig(r).await {
+                    Ok(sig) => chain
+                        .panel()
+                        .verifyBeacon(r, sig.into())
+                        .call()
+                        .await
+                        .map(|_| ())
+                        .map_err(|e| anyhow::anyhow!("{e}")),
+                    Err(e) => Err(e),
+                };
+                all &= line(
+                    checked.is_ok(),
+                    "beacon check",
+                    match checked {
+                        Ok(()) => format!("round {r} verifies on the panel (eth_call)"),
+                        Err(e) => format!("round {r}: {e:#}"),
+                    },
+                );
+            }
+            Err(e) => all &= line(false, "drand", format!("{e:#}")),
+        }
+        let frozen = chain.frozen().await.unwrap_or(false);
+        let ns = next_slot(t);
+        let pend = chain.panel().pending(ns).call().await.unwrap_or(0);
+        line(
+            true,
+            "freeze",
+            format!(
+                "{} now; next slot {} has {pend} due draws",
+                if frozen { "frozen" } else { "not frozen" },
+                rfc3339(ns)
+            ),
+        );
+    }
     let signer = load_signer(home, &cfg, pw);
     all &= line(
         signer.is_ok(),
@@ -512,23 +705,70 @@ async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<
             Ok(o) => {
                 line(true, "owner", format!("{o}"));
                 let r = chain.registry();
-                let free = r
-                    .freeStake(o)
+                let lock = r.LOCK().call().await.map(|v| v.to::<u128>()).unwrap_or(0);
+                let min = r
+                    .MIN_STAKE()
                     .call()
                     .await
                     .map(|v| v.to::<u128>())
                     .unwrap_or(0);
-                let lock = r.LOCK().call().await.map(|v| v.to::<u128>()).unwrap_or(0);
-                let room = free.checked_div(lock).unwrap_or(0);
-                all &= line(
-                    room > 0,
-                    "lock room",
-                    format!(
-                        "{} free, {} votes",
-                        seer_agent::util::fmt_units6(free),
-                        room
-                    ),
-                );
+                let sen = r.SENIORITY().call().await.unwrap_or(0);
+                match chain.agent_rec(o).await {
+                    Ok(a) => {
+                        let room = a.room(lock);
+                        let free = a.stake.saturating_sub(a.locked);
+                        let d = format!(
+                            "{} free = {room} seats (one seat locks {})",
+                            fmt_units6(free),
+                            fmt_units6(lock)
+                        );
+                        if room == 0 {
+                            all &= line(false, "seat room", d);
+                        } else if room < ROOM_SEATS {
+                            warn(
+                                "seat room",
+                                format!("{d}; keep {ROOM_SEATS} seats free for a re-vote"),
+                            );
+                        } else {
+                            line(true, "seat room", d);
+                        }
+                        if net.is_ok() {
+                            let w = chain.panel().stakeOf(o).call().await.unwrap_or_default();
+                            let tot = chain.panel().total().call().await.unwrap_or_default();
+                            let share = if tot.is_zero() {
+                                0.0
+                            } else {
+                                w.to::<u128>() as f64 * 100.0 / tot.to::<u128>() as f64
+                            };
+                            line(
+                                true,
+                                "stake tree",
+                                format!(
+                                    "weight {} of {} ({share:.1}%)",
+                                    fmt_units6(w.to::<u128>()),
+                                    fmt_units6(tot.to::<u128>())
+                                ),
+                            );
+                        }
+                        match a.out_of_tree(min, t) {
+                            None => {
+                                line(true, "in the tree", "yes: the draw can pick you".into());
+                            }
+                            Some(why) => all &= line(false, "in the tree", format!("no: {why}")),
+                        };
+                        if a.joined_at != 0 {
+                            line(
+                                true,
+                                "seniority",
+                                format!(
+                                    "seats for markets with a deadline at or after {}",
+                                    rfc3339(a.joined_at + sen)
+                                ),
+                            );
+                        }
+                    }
+                    Err(e) => all &= line(false, "registry record", format!("{e:#}")),
+                }
                 let (votes, wins, strikes) = r
                     .trackRecord(o)
                     .call()
@@ -539,13 +779,6 @@ async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<
                     true,
                     "track record",
                     format!("{votes} votes, {wins} wins, {strikes} strikes in window"),
-                );
-                let t = chain.chain_time().await.unwrap_or(0);
-                let el = r.eligible(o, t + 86_400).call().await.unwrap_or(false);
-                all &= line(
-                    el,
-                    "eligible",
-                    "for a market with a deadline in 1 day".into(),
                 );
             }
             Err(_) => {
@@ -572,7 +805,6 @@ async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<
         }
         Err(e) => all &= line(false, "model runner", format!("{e:#}")),
     }
-    let t = chain.chain_time().await.unwrap_or(0);
     let skew = now() as i64 - t as i64;
     all &= line(
         skew.abs() < 120,
@@ -586,24 +818,54 @@ async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<
 }
 
 async fn simulate(home: &std::path::Path, market: Option<Address>) -> Result<()> {
-    let cfg = Config::load(home)?;
+    let mut cfg = Config::load(home)?;
+    // The payouts and panel addresses come from the votes contract. With no RPC,
+    // the rules for them show as deny.
+    if cfg.votes != Address::ZERO
+        && let Ok(mut c) = Chain::connect(&cfg, None).await
+        && c.bind_net().await.is_ok()
+    {
+        cfg = c.cfg;
+    } else if cfg.payouts.is_none() {
+        println!(
+            "note: the payouts address is not known (no votes address, or no RPC answer); payouts rules show as deny"
+        );
+    }
     let policy = Policy::load(home)?;
     let store = seer_agent::store::Store::open(home)?;
     let usage = store.state.usage.for_day(day(now()));
     println!("usage today: {} votes, {} gas", usage.votes, usage.gas);
+    let pay = cfg.payouts.unwrap_or_default();
+    // (contract, address, function, typical gas)
     let fns = [
-        ("votes", cfg.votes, "commitVote"),
-        ("votes", cfg.votes, "revealVote"),
-        ("votes", cfg.votes, "finalize"),
-        ("votes", cfg.votes, "claim"),
-        ("votes", cfg.votes, "reportLeak"),
-        ("votes", cfg.votes, "challenge"),
-        ("registry", cfg.registry, "acceptOperator"),
-        ("registry", cfg.registry, "withdraw"),
+        ("votes", cfg.votes, "draw", 1_200_000),
+        ("votes", cfg.votes, "commitVote", 300_000),
+        ("votes", cfg.votes, "revealVote", 300_000),
+        ("votes", cfg.votes, "finalize", 300_000),
+        ("votes", cfg.votes, "noShow", 300_000),
+        ("votes", cfg.votes, "reportLeak", 300_000),
+        ("votes", cfg.votes, "challenge", 300_000),
+        ("payouts", pay, "claim", 300_000),
+        ("payouts", pay, "reclaimBounty", 300_000),
+        ("registry", cfg.registry, "sync", 300_000),
+        ("registry", cfg.registry, "acceptOperator", 300_000),
+        ("registry", cfg.registry, "withdraw", 300_000),
     ];
-    for (n, a, f) in fns {
-        let r = policy.check_tx(&cfg, a, f, 300_000, usage);
-        println!("{:7} {n}.{f}", if r.is_ok() { "allow" } else { "deny" });
+    for (n, a, f, gas) in fns {
+        let r = policy.check_tx(&cfg, a, f, gas, usage);
+        let known = a != Address::ZERO;
+        println!(
+            "{:7} {n}.{f} ({gas} gas){}",
+            if r.is_ok() { "allow" } else { "deny" },
+            match (f, r.is_ok()) {
+                _ if !known => ": address not known",
+                ("draw", false) => ": this agent never relays a draw",
+                ("claim", false) => ": claims must be sent by hand",
+                ("noShow", true) if !cfg.strike_no_shows => ": allowed, but strike_no_shows is off",
+                ("sync", false) => ": after a cool-off, sync by hand",
+                _ => "",
+            }
+        );
     }
     for (m, meta) in &store.state.markets {
         if market.is_some_and(|x| x != *m) {
@@ -619,9 +881,12 @@ async fn simulate(home: &std::path::Path, market: Option<Address>) -> Result<()>
             usage,
         );
         if why.is_empty() {
-            println!("vote    {m}");
+            println!("vote    {m} (when seated)");
         } else {
-            println!("skip    {m}: {}", why.join("; "));
+            println!(
+                "skip    {m}: {} (if the draw seats you, a skip gives a no-show strike)",
+                why.join("; ")
+            );
         }
     }
     Ok(())

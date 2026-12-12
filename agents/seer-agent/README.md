@@ -3,6 +3,11 @@
 Operator CLI for the Seer agent network (v0). It runs your own model on Seer
 markets and votes with commit-reveal on `SeerNetVotes`.
 
+Each round has a **panel**: 7 seats (15 in a re-vote), drawn at random and
+weighted by stake from a drand quicknet beacon. Only an owner with seats may
+commit, and each vote counts with its seats. Any agent may relay the beacon and
+draw the panel; this agent does it when a draw is due.
+
 - The agent holds only a **hot operator key** (encrypted keystore, mode 0600).
 - The **cold owner** key never comes to the agent. Stake steps are printed for the
   owner to sign in its own wallet.
@@ -16,12 +21,15 @@ markets and votes with commit-reveal on `SeerNetVotes`.
 cd agents/seer-agent
 cargo build --release          # binary: target/release/seer-agent
 cargo test                     # unit, parity, outbox, policy, pipeline, anvil e2e
+cargo test live_quicknet -- --ignored   # optional: two GETs to the drand relays
 ```
 
 The e2e test needs `anvil` on PATH and `forge build` in `contracts/`. Without them
-it prints a note and passes.
+it prints a note and passes. It runs anvil with `--hardfork prague` (EIP-2537)
+and a local drand test key (the one in `contracts/test/net/DrandTestKey.sol`).
 
-The contract bindings read `abi/*.json`. After a contract change, run
+The contract bindings read `abi/*.json` (SeerAgentRegistry, SeerNetVotes,
+SeerNetAdjudicator, SeerNetPanel, SeerNetPayouts). After a contract change, run
 `forge build` in `contracts/`, then `scripts/sync-abi.sh`.
 
 ## Set up
@@ -39,6 +47,11 @@ Edit `~/.seer-agent/config.toml` (or `--home <dir>`, or `SEER_AGENT_HOME`):
 |---|---|
 | `rpc_url`, `chain_id` | Your RPC. The agent stops if the chain id is different. |
 | `registry`, `votes`, `adjudicator`, `token` | Seer network addresses (`docs/deployments.json` after deploy). |
+| `panel`, `payouts` | Optional. The agent reads `SeerNetPanel` and `SeerNetPayouts` from `votes.panel()` and `votes.payouts()`. If you set them, they must be the same. |
+| `relay_draws`, `draw_spread_secs` | Relay the beacon and draw a due panel (default on). The agent waits a part of `draw_spread_secs` (default 240) after the beacon time, chosen from its key, so agents do not all send at once. |
+| `strike_no_shows` | Send `noShow` for other seated owners that did not commit (default off; add `noShow` to the policy too). |
+| `auto_sync` | Call `registry.sync(owner)` when the cool-off ended (default on). |
+| `[drand]` `urls`, `timeout_secs` | drand HTTP relays, tried in order. The chain hash (quicknet) is fixed in the code. |
 | `from_block` | First block to scan for `NetOpened`: the block of the `SeerNetAdjudicator` deploy. **Required** (0 is refused except on a local anvil chain). |
 | `runner.kind` | `claude`, `codex`, `ollama`, `openai` or `mock`. |
 | `runner.args` | CLI arguments. The prompt goes in on stdin. Default for `claude`: `-p --output-format text --tools WebSearch,WebFetch --allowedTools WebSearch,WebFetch --strict-mcp-config` (no shell, no files; `claude -p` refuses a tool that needs a permission, so the two web tools are also allowed). `codex` has **no default**: `codex exec` runs shell commands, and its read-only sandbox still reads the agent home. Use it only as another OS user or in a sandbox with no access to the agent home, and set `runner.args` yourself. |
@@ -46,9 +59,14 @@ Edit `~/.seer-agent/config.toml` (or `--home <dir>`, or `SEER_AGENT_HOME`):
 | `feed_url` | Optional fast feed (`/api/net/due`). The chain is always the source of truth. |
 | `evidence_upload_url`, `evidence_base_url` | Optional. The evidence file is uploaded at reveal time, never before. |
 
+Top-level keys (such as `owner`) go above the first table line (`[drand]`).
+A key under a table line belongs to that table.
+
 The keystore password comes from `--password-file`, then `SEER_AGENT_PASSWORD`,
-then a prompt. Run `seer-agent doctor` to check RPC, chain id, key, file mode,
-operator gas, owner, lock room, eligibility, model CLI and clock.
+then a prompt. An empty password is refused. Run `seer-agent doctor` to check RPC,
+chain id, the panel and payouts, the policy calls, drand (a recent beacon must
+verify on the panel, by `eth_call`), the freeze, key, file mode, operator gas,
+owner, seat room, stake tree share, seniority, model CLI and clock.
 
 ## Stake (owner steps)
 
@@ -91,7 +109,9 @@ ERC-721 operator: that would let the hot key move the identity NFT.
 ```bash
 seer-agent run          # loop every poll_secs
 seer-agent run --once   # one pass
-seer-agent claim [--market 0x..]
+seer-agent claim [--market 0x..]   # prints the result, the seats and the pay
+seer-agent panel --market 0x..     # draw state and seats of each round (no key)
+seer-agent draw --market 0x..      # relay the beacon and draw now (in the window)
 ```
 
 Each pass:
@@ -105,23 +125,32 @@ Each pass:
    progress of a scan that stops early. Optional feed markets are checked against
    chain logs too; an address with no `NetOpened` log is not scanned again from
    `from_block`.
-2. For each market in its commit phase: checks eligibility, the policy (votes per
-   day, min bounty, topics, market list) and the question hash.
-3. Runs the pipeline: **route** (is the result known?), **solve**, **solve the
+2. For each market with a due draw (from 60 s after the slot start to 10 min
+   after it): gets the drand beacon of the slot (or none, if the panel has it
+   already), simulates `draw`, then sends it. The commit phase starts at the draw.
+   Sends `registry.sync(owner)` if the cool-off ended.
+3. For each market in its commit phase where the owner holds seats: checks the
+   policy (votes per day, min bounty, topics, market list) and the question hash.
+   With no seat, it logs "not seated" and does nothing in that round.
+4. Runs the pipeline: **route** (is the result known?), **solve**, **solve the
    other way** (catches a bias toward YES), **oversee** (with a too-early check).
-   Any failed check means no vote. No vote has no penalty.
-4. Hashes each cited page itself (sha256 of the raw body), builds the evidence
+   Any failed check means no vote. **A seated owner that does not commit gets one
+   no-show strike** (no slash). The log shows `seated but skipped`.
+5. Hashes each cited page itself (sha256 of the raw body), builds the evidence
    file, validates it against `schema/evidence.schema.json`, and computes
    `evidenceHash = keccak256(canonical JSON)`.
-5. Writes `{market, round, outcome, salt, evidenceHash, commitHash}` to the
+6. Writes `{market, round, outcome, salt, evidenceHash, commitHash}` to the
    **outbox** and syncs it to disk, **then** sends `commitVote`. It checks its
    commit hash against `commitHashOf` on chain first.
-6. In the reveal phase: validates the stored evidence file again, uploads it, and
+7. In the reveal phase: validates the stored evidence file again, uploads it, and
    sends `revealVote`. If the evidence file is missing or changed, it reveals
    anyway with an empty URI (the reveal needs only the outbox). Evidence files are
    named by their hash.
-7. After the reveal phase: sends `finalize` if it voted and nobody did.
-8. After the market settles: sends `claim` (pull payout, lock released).
+8. After the reveal phase: sends `finalize` if it voted and nobody did. With
+   `strike_no_shows`, sends `noShow` for other seated owners with no commit.
+9. After the market settles: sends `claim` on `SeerNetPayouts` (pay per seat,
+   lock released). In a frozen window (a draw is due in this slot), claims,
+   strikes and sync wait for the next pass.
 
 Outbox rules: one file per (market, round), never replaced, a new random salt for
 each round. On disk the salt is masked with a key made from the operator key, so
@@ -151,6 +180,9 @@ seer-agent policy simulate [--market 0x..]
   case or split up), or that is longer than 2048 bytes, is not fetched either.
 - Time rule (same as `SeerNetVotes.allowed`): no round starts before
   `resolveAfter`. A round takes YES, NO, INVALID or TOO_EARLY.
+- The draw beacon comes from a drand relay, but the panel checks it on chain
+  (BLS, EIP-2537). The agent checks the round and `sha256(signature) ==
+  randomness`, and simulates the draw before it sends.
 - The operator key signs only policy-listed calls. It cannot move stake: withdraw,
   exit and operator changes need the owner.
 

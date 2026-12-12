@@ -8,6 +8,7 @@
 pub mod abi;
 pub mod chain;
 pub mod config;
+pub mod drand;
 pub mod evidence;
 pub mod hashes;
 pub mod keystore;
