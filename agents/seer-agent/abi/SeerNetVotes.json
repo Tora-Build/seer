@@ -6,35 +6,19 @@
         "name": "registry_",
         "type": "address",
         "internalType": "contract ISeerAgentRegistry"
+      },
+      {
+        "name": "panel_",
+        "type": "address",
+        "internalType": "contract ISeerNetPanel"
+      },
+      {
+        "name": "payouts_",
+        "type": "address",
+        "internalType": "contract ISeerNetPayouts"
       }
     ],
     "stateMutability": "nonpayable"
-  },
-  {
-    "type": "function",
-    "name": "BOUNTY_AUTH_TAG",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "bytes32",
-        "internalType": "bytes32"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
-    "name": "BOUNTY_WITNESS_TYPEHASH",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "bytes32",
-        "internalType": "bytes32"
-      }
-    ],
-    "stateMutability": "view"
   },
   {
     "type": "function",
@@ -45,19 +29,6 @@
         "name": "",
         "type": "uint256",
         "internalType": "uint256"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
-    "name": "CLAIM_WINDOW",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint64",
-        "internalType": "uint64"
       }
     ],
     "stateMutability": "view"
@@ -90,6 +61,19 @@
   },
   {
     "type": "function",
+    "name": "C_NOSHOW",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint8",
+        "internalType": "uint8"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "C_REVERSED",
     "inputs": [],
     "outputs": [
@@ -103,20 +87,20 @@
   },
   {
     "type": "function",
-    "name": "F_COMMITTED",
+    "name": "DRAW_WINDOW",
     "inputs": [],
     "outputs": [
       {
         "name": "",
-        "type": "uint8",
-        "internalType": "uint8"
+        "type": "uint64",
+        "internalType": "uint64"
       }
     ],
     "stateMutability": "view"
   },
   {
     "type": "function",
-    "name": "F_LOCKED",
+    "name": "F_COMMITTED",
     "inputs": [],
     "outputs": [
       {
@@ -168,7 +152,7 @@
   },
   {
     "type": "function",
-    "name": "F_WINNER",
+    "name": "K",
     "inputs": [],
     "outputs": [
       {
@@ -246,7 +230,7 @@
   },
   {
     "type": "function",
-    "name": "PAY_3009",
+    "name": "MIN_RESEATS",
     "inputs": [],
     "outputs": [
       {
@@ -259,7 +243,7 @@
   },
   {
     "type": "function",
-    "name": "PAY_APPROVE",
+    "name": "MIN_REVEALERS",
     "inputs": [],
     "outputs": [
       {
@@ -272,7 +256,7 @@
   },
   {
     "type": "function",
-    "name": "PAY_PERMIT2",
+    "name": "MIN_SEATS",
     "inputs": [],
     "outputs": [
       {
@@ -285,26 +269,13 @@
   },
   {
     "type": "function",
-    "name": "PERMIT2",
+    "name": "PANEL_LAG",
     "inputs": [],
     "outputs": [
       {
         "name": "",
-        "type": "address",
-        "internalType": "contract IPermit2"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
-    "name": "QUORUM",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint16",
-        "internalType": "uint16"
+        "type": "uint64",
+        "internalType": "uint64"
       }
     ],
     "stateMutability": "view"
@@ -324,7 +295,33 @@
   },
   {
     "type": "function",
+    "name": "REVOTE_K",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint8",
+        "internalType": "uint8"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "ROUND",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint64",
+        "internalType": "uint64"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "SLOT",
     "inputs": [],
     "outputs": [
       {
@@ -350,7 +347,7 @@
   },
   {
     "type": "function",
-    "name": "bondOf",
+    "name": "book",
     "inputs": [
       {
         "name": "market",
@@ -361,79 +358,43 @@
     "outputs": [
       {
         "name": "b",
-        "type": "uint96",
-        "internalType": "uint96"
+        "type": "tuple",
+        "internalType": "struct ISeerNetVotes.Book",
+        "components": [
+          {
+            "name": "creator",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "challenger",
+            "type": "address",
+            "internalType": "address"
+          },
+          {
+            "name": "netOutcome",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "fin",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "done",
+            "type": "bool",
+            "internalType": "bool"
+          },
+          {
+            "name": "lastFin",
+            "type": "uint16",
+            "internalType": "uint16"
+          }
+        ]
       }
     ],
     "stateMutability": "view"
-  },
-  {
-    "type": "function",
-    "name": "bountyNonce",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "internalType": "address"
-      },
-      {
-        "name": "specHash",
-        "type": "bytes32",
-        "internalType": "bytes32"
-      },
-      {
-        "name": "resolveAfter",
-        "type": "uint64",
-        "internalType": "uint64"
-      },
-      {
-        "name": "amount",
-        "type": "uint96",
-        "internalType": "uint96"
-      },
-      {
-        "name": "salt",
-        "type": "bytes32",
-        "internalType": "bytes32"
-      }
-    ],
-    "outputs": [
-      {
-        "name": "",
-        "type": "bytes32",
-        "internalType": "bytes32"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
-    "name": "bountyWitness",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "internalType": "address"
-      },
-      {
-        "name": "specHash",
-        "type": "bytes32",
-        "internalType": "bytes32"
-      },
-      {
-        "name": "resolveAfter",
-        "type": "uint64",
-        "internalType": "uint64"
-      }
-    ],
-    "outputs": [
-      {
-        "name": "",
-        "type": "bytes32",
-        "internalType": "bytes32"
-      }
-    ],
-    "stateMutability": "pure"
   },
   {
     "type": "function",
@@ -450,6 +411,30 @@
         "name": "",
         "type": "address",
         "internalType": "address"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "canSit",
+    "inputs": [
+      {
+        "name": "market",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "owner",
+        "type": "address",
+        "internalType": "address"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "",
+        "type": "bool",
+        "internalType": "bool"
       }
     ],
     "stateMutability": "view"
@@ -475,73 +460,6 @@
       }
     ],
     "outputs": [],
-    "stateMutability": "nonpayable"
-  },
-  {
-    "type": "function",
-    "name": "claim",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "internalType": "address"
-      },
-      {
-        "name": "owner",
-        "type": "address",
-        "internalType": "address"
-      }
-    ],
-    "outputs": [
-      {
-        "name": "pay",
-        "type": "uint96",
-        "internalType": "uint96"
-      }
-    ],
-    "stateMutability": "nonpayable"
-  },
-  {
-    "type": "function",
-    "name": "claimBond",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "internalType": "address"
-      }
-    ],
-    "outputs": [
-      {
-        "name": "amount",
-        "type": "uint96",
-        "internalType": "uint96"
-      }
-    ],
-    "stateMutability": "nonpayable"
-  },
-  {
-    "type": "function",
-    "name": "claimReward",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "internalType": "address"
-      },
-      {
-        "name": "requestId",
-        "type": "bytes32",
-        "internalType": "bytes32"
-      }
-    ],
-    "outputs": [
-      {
-        "name": "amount",
-        "type": "uint96",
-        "internalType": "uint96"
-      }
-    ],
     "stateMutability": "nonpayable"
   },
   {
@@ -603,12 +521,109 @@
   },
   {
     "type": "function",
+    "name": "draw",
+    "inputs": [
+      {
+        "name": "market",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "sig",
+        "type": "bytes",
+        "internalType": "bytes"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
     "name": "finalize",
     "inputs": [
       {
         "name": "market",
         "type": "address",
         "internalType": "address"
+      }
+    ],
+    "outputs": [],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "judge",
+    "inputs": [
+      {
+        "name": "market",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "owner",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "fin",
+        "type": "uint8",
+        "internalType": "uint8"
+      }
+    ],
+    "outputs": [
+      {
+        "name": "j",
+        "type": "tuple",
+        "internalType": "struct ISeerNetVotes.Judgement",
+        "components": [
+          {
+            "name": "result",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "slashSeats",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "seats",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "minus",
+            "type": "bool",
+            "internalType": "bool"
+          },
+          {
+            "name": "strikes",
+            "type": "uint8",
+            "internalType": "uint8"
+          }
+        ]
+      }
+    ],
+    "stateMutability": "nonpayable"
+  },
+  {
+    "type": "function",
+    "name": "noShow",
+    "inputs": [
+      {
+        "name": "market",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "owner",
+        "type": "address",
+        "internalType": "address"
+      },
+      {
+        "name": "round",
+        "type": "uint8",
+        "internalType": "uint8"
       }
     ],
     "outputs": [],
@@ -698,6 +713,32 @@
   },
   {
     "type": "function",
+    "name": "panel",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "contract ISeerNetPanel"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "payouts",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "contract ISeerNetPayouts"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "postClarification",
     "inputs": [
       {
@@ -717,44 +758,6 @@
       }
     ],
     "outputs": [],
-    "stateMutability": "nonpayable"
-  },
-  {
-    "type": "function",
-    "name": "reclaimAt",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "internalType": "address"
-      }
-    ],
-    "outputs": [
-      {
-        "name": "",
-        "type": "uint256",
-        "internalType": "uint256"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
-    "name": "reclaimBounty",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "internalType": "address"
-      }
-    ],
-    "outputs": [
-      {
-        "name": "amount",
-        "type": "uint96",
-        "internalType": "uint96"
-      }
-    ],
     "stateMutability": "nonpayable"
   },
   {
@@ -885,19 +888,6 @@
   },
   {
     "type": "function",
-    "name": "token",
-    "inputs": [],
-    "outputs": [
-      {
-        "name": "",
-        "type": "address",
-        "internalType": "contract IERC20"
-      }
-    ],
-    "stateMutability": "view"
-  },
-  {
-    "type": "function",
     "name": "voteOf",
     "inputs": [
       {
@@ -923,11 +913,6 @@
             "internalType": "bytes32"
           },
           {
-            "name": "paid",
-            "type": "uint96",
-            "internalType": "uint96"
-          },
-          {
             "name": "round",
             "type": "uint8",
             "internalType": "uint8"
@@ -939,6 +924,36 @@
           },
           {
             "name": "flags",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "seats",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "majSeats",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "drawn",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "seated",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "committed",
+            "type": "uint8",
+            "internalType": "uint8"
+          },
+          {
+            "name": "struck",
             "type": "uint8",
             "internalType": "uint8"
           }
@@ -999,56 +1014,6 @@
       }
     ],
     "stateMutability": "view"
-  },
-  {
-    "type": "event",
-    "name": "BondSettled",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "indexed": true,
-        "internalType": "address"
-      },
-      {
-        "name": "challenger",
-        "type": "address",
-        "indexed": true,
-        "internalType": "address"
-      },
-      {
-        "name": "right",
-        "type": "bool",
-        "indexed": false,
-        "internalType": "bool"
-      }
-    ],
-    "anonymous": false
-  },
-  {
-    "type": "event",
-    "name": "BountyReclaimed",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "indexed": true,
-        "internalType": "address"
-      },
-      {
-        "name": "to",
-        "type": "address",
-        "indexed": true,
-        "internalType": "address"
-      },
-      {
-        "name": "amount",
-        "type": "uint96",
-        "indexed": false,
-        "internalType": "uint96"
-      }
-    ],
-    "anonymous": false
   },
   {
     "type": "event",
@@ -1121,37 +1086,6 @@
   },
   {
     "type": "event",
-    "name": "Claimed",
-    "inputs": [
-      {
-        "name": "market",
-        "type": "address",
-        "indexed": true,
-        "internalType": "address"
-      },
-      {
-        "name": "owner",
-        "type": "address",
-        "indexed": true,
-        "internalType": "address"
-      },
-      {
-        "name": "paid",
-        "type": "uint96",
-        "indexed": false,
-        "internalType": "uint96"
-      },
-      {
-        "name": "result",
-        "type": "uint8",
-        "indexed": false,
-        "internalType": "uint8"
-      }
-    ],
-    "anonymous": false
-  },
-  {
-    "type": "event",
     "name": "ClarificationPosted",
     "inputs": [
       {
@@ -1183,6 +1117,25 @@
         "type": "uint64",
         "indexed": false,
         "internalType": "uint64"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "DrawMissed",
+    "inputs": [
+      {
+        "name": "market",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "round",
+        "type": "uint8",
+        "indexed": false,
+        "internalType": "uint8"
       }
     ],
     "anonymous": false
@@ -1371,7 +1324,7 @@
         "internalType": "uint8"
       },
       {
-        "name": "roundStart",
+        "name": "drawAt",
         "type": "uint64",
         "indexed": false,
         "internalType": "uint64"
@@ -1418,7 +1371,7 @@
   },
   {
     "type": "event",
-    "name": "RewardClaimed",
+    "name": "NoShow",
     "inputs": [
       {
         "name": "market",
@@ -1427,16 +1380,53 @@
         "internalType": "address"
       },
       {
-        "name": "to",
+        "name": "owner",
         "type": "address",
         "indexed": true,
         "internalType": "address"
       },
       {
-        "name": "amount",
-        "type": "uint96",
+        "name": "round",
+        "type": "uint8",
         "indexed": false,
-        "internalType": "uint96"
+        "internalType": "uint8"
+      }
+    ],
+    "anonymous": false
+  },
+  {
+    "type": "event",
+    "name": "PanelReady",
+    "inputs": [
+      {
+        "name": "market",
+        "type": "address",
+        "indexed": true,
+        "internalType": "address"
+      },
+      {
+        "name": "round",
+        "type": "uint8",
+        "indexed": false,
+        "internalType": "uint8"
+      },
+      {
+        "name": "k",
+        "type": "uint8",
+        "indexed": false,
+        "internalType": "uint8"
+      },
+      {
+        "name": "filled",
+        "type": "uint8",
+        "indexed": false,
+        "internalType": "uint8"
+      },
+      {
+        "name": "agentsDrawn",
+        "type": "uint8",
+        "indexed": false,
+        "internalType": "uint8"
       }
     ],
     "anonymous": false
@@ -1515,7 +1505,7 @@
   },
   {
     "type": "error",
-    "name": "BadPayment",
+    "name": "AlreadyDrawn",
     "inputs": []
   },
   {
@@ -1575,11 +1565,6 @@
   },
   {
     "type": "error",
-    "name": "NotEligible",
-    "inputs": []
-  },
-  {
-    "type": "error",
     "name": "NotFinal",
     "inputs": []
   },
@@ -1590,12 +1575,22 @@
   },
   {
     "type": "error",
+    "name": "NotNoShow",
+    "inputs": []
+  },
+  {
+    "type": "error",
     "name": "NotOpenable",
     "inputs": []
   },
   {
     "type": "error",
-    "name": "NotRewarded",
+    "name": "NotPayouts",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "NotSeated",
     "inputs": []
   },
   {
@@ -1612,17 +1607,6 @@
     "type": "error",
     "name": "ReentrancyGuardReentrantCall",
     "inputs": []
-  },
-  {
-    "type": "error",
-    "name": "SafeERC20FailedOperation",
-    "inputs": [
-      {
-        "name": "token",
-        "type": "address",
-        "internalType": "address"
-      }
-    ]
   },
   {
     "type": "error",
