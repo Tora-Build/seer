@@ -14,6 +14,7 @@ import {ISeerNetPanel} from "src/net/ISeerNetPanel.sol";
 import {ISeerNetPayouts} from "src/net/ISeerNetPayouts.sol";
 import {IReputationRegistry} from "src/net/IReputationRegistry.sol";
 import {DrandBeacon} from "src/net/lib/DrandBeacon.sol";
+import {MockUSDG} from "src/mocks/MockUSDG.sol";
 
 interface IFactoryBufferNet {
     function invalidationBuffer() external view returns (uint64);
@@ -24,7 +25,8 @@ interface IReputationIdentity {
 }
 
 /**
- * @notice Deploy the Seer agent network: SeerAgentRegistry, SeerNetPanel (the stake
+ * @notice Deploy the Seer agent network: a new MockUSDG test token when asked,
+ *         SeerAgentRegistry, SeerNetPanel (the stake
  *         tree and the drand quicknet check), SeerNetPayouts, SeerNetAdjudicator (it
  *         creates SeerNetVotes), SeerNetLens and, when an ERC-8004 reputation
  *         registry is set, SeerNetReputation. It binds SeerNetPayouts as the only
@@ -34,7 +36,7 @@ interface IReputationIdentity {
  *  Every address comes from the environment. There are no keys in this file. Sign
  *  with your own wallet (--ledger, --trezor, --account or --interactive).
  *
- *   SEER_NET_TOKEN=<address> SEER_MARKET_FACTORY=<address> SEER_ATTESTER=<address> \
+ *   SEER_NET_TOKEN=new SEER_MARKET_FACTORY=<address> SEER_ATTESTER=<address> \
  *   SEER_GUARDIAN=<address> SEER_FEE_RECIPIENT=<address> SEER_CHAIN_ID=46630 \
  *   forge script script/DeploySeerNet.s.sol \
  *     --rpc-url https://rpc.testnet.chain.robinhood.com \
@@ -43,10 +45,6 @@ interface IReputationIdentity {
  * Required environment (no defaults):
  *   SEER_CHAIN_ID        the chain you mean to deploy on. The script stops on any
  *                        other chain.
- *   SEER_NET_TOKEN       stake, bounty and bond token. 46630 testnet: Mock USDG
- *                        0x30C8DC950284903Bc2d2468Ad520d7283cEEFb83 (approve and
- *                        Permit2 paths only), or real USDG
- *                        0x7E955252E15c84f5768B83c41a71F9eba181802F (EIP-3009 too).
  *   SEER_MARKET_FACTORY  node A MarketFactory.
  *   SEER_ATTESTER        IMD's oracle signing key. On 46630 another key needs
  *                        SEER_ALLOW_TEST_ATTESTER=1 (fork tests only).
@@ -55,6 +53,13 @@ interface IReputationIdentity {
  *   SEER_FEE_RECIPIENT   the adjudicator's resolution recipient.
  *
  * Optional environment (defaults in brackets):
+ *   SEER_NET_TOKEN         stake, bounty and bond token [new]. Unset or "new": the
+ *                          script deploys a new MockUSDG first (test token, public
+ *                          mint, EIP-2612 and EIP-3009 like real USDG) and prints
+ *                          its address. Else an address: real USDG on 46630 is
+ *                          0x7E955252E15c84f5768B83c41a71F9eba181802F. The old Mock
+ *                          USDG 0x30C8DC950284903Bc2d2468Ad520d7283cEEFb83 has no
+ *                          EIP-2612 or EIP-3009 (approve and Permit2 only).
  *   SEER_8004_IDENTITY     ERC-8004 IdentityRegistry, checked at join [0 = no check].
  *                          46630: 0x8004A818BFB912233c491871b3d84c89A494BD9e
  *   SEER_8004_REPUTATION   ERC-8004 ReputationRegistry [0 = no SeerNetReputation].
@@ -65,7 +70,9 @@ interface IReputationIdentity {
  *                          Use 7200 or more on mainnet.
  *   SEER_MIN_STAKE [100e6], SEER_LOCK [20e6], SEER_SENIORITY [1 day],
  *   SEER_UNBOND [2 days], SEER_STRIKE_LIMIT [3], SEER_STRIKE_WINDOW [30 days],
- *   SEER_COOL_OFF [7 days]. Amounts are in token units (USDG has 6 decimals).
+ *   SEER_COOL_OFF [7 days], SEER_MAX_WEIGHT [1000e6] (largest draw weight of one
+ *   owner; 0 = no cap; else at least SEER_MIN_STAKE). Amounts are in token units
+ *   (USDG has 6 decimals).
  *
  * drand quicknet (the panel's randomness) is fixed in this file: chain hash, public
  * key, genesis, period and one real beacon (round 1,000,000), all from
@@ -120,7 +127,8 @@ contract DeploySeerNet is Script {
 
     struct Config {
         uint256 chainId;
-        address token;
+        address token; // 0 with newToken (set by deploy)
+        bool newToken; // deploy a new MockUSDG first
         address marketFactory;
         address attester;
         address guardian;
@@ -137,6 +145,7 @@ contract DeploySeerNet is Script {
         uint8 strikeLimit;
         uint64 strikeWindow;
         uint64 coolOff;
+        uint96 maxWeight;
         bool allowNoGuardian;
         bool allowTestAttester;
         // drand
@@ -149,6 +158,7 @@ contract DeploySeerNet is Script {
     }
 
     struct Deployed {
+        MockUSDG mockToken; // 0 unless SEER_NET_TOKEN was unset or "new"
         SeerAgentRegistry registry;
         SeerNetPanel panel;
         SeerNetPayouts payouts;
@@ -160,7 +170,8 @@ contract DeploySeerNet is Script {
 
     function config() public view returns (Config memory c) {
         c.chainId = vm.envUint("SEER_CHAIN_ID");
-        c.token = vm.envAddress("SEER_NET_TOKEN");
+        (c.token, c.newToken) =
+            parseToken(vm.envOr("SEER_NET_TOKEN", string("new")));
         c.marketFactory = vm.envAddress("SEER_MARKET_FACTORY");
         c.attester = vm.envAddress("SEER_ATTESTER");
         c.guardian = vm.envAddress("SEER_GUARDIAN");
@@ -178,6 +189,7 @@ contract DeploySeerNet is Script {
         c.strikeLimit = uint8(_num("SEER_STRIKE_LIMIT", 3, type(uint8).max));
         c.strikeWindow = uint64(_num("SEER_STRIKE_WINDOW", 30 days, type(uint64).max));
         c.coolOff = uint64(_num("SEER_COOL_OFF", 7 days, type(uint64).max));
+        c.maxWeight = uint96(_num("SEER_MAX_WEIGHT", 1000e6, type(uint96).max));
         c.allowNoGuardian = vm.envOr("SEER_ALLOW_NO_GUARDIAN", false);
         c.allowTestAttester = vm.envOr("SEER_ALLOW_TEST_ATTESTER", false);
         c.drandTest = vm.envOr("SEER_DRAND_TEST", false);
@@ -196,6 +208,15 @@ contract DeploySeerNet is Script {
         }
     }
 
+    /// @notice SEER_NET_TOKEN: "" or "new" means deploy a new MockUSDG (token 0),
+    ///         else an address.
+    function parseToken(string memory t) public pure returns (address, bool) {
+        if (bytes(t).length == 0 || keccak256(bytes(t)) == keccak256("new")) {
+            return (address(0), true);
+        }
+        return (vm.parseAddress(t), false);
+    }
+
     function _num(string memory key, uint256 dflt, uint256 max)
         internal
         view
@@ -212,6 +233,9 @@ contract DeploySeerNet is Script {
         d = deploy(c);
         vm.stopBroadcast();
 
+        if (c.newToken) {
+            console2.log("MockUSDG (new)     ", address(d.mockToken));
+        }
         console2.log("SeerAgentRegistry  ", address(d.registry));
         console2.log("SeerNetPanel       ", address(d.panel));
         console2.log("SeerNetPayouts     ", address(d.payouts));
@@ -219,7 +243,7 @@ contract DeploySeerNet is Script {
         console2.log("SeerNetVotes       ", address(d.votes));
         console2.log("SeerNetLens        ", address(d.lens));
         console2.log("SeerNetReputation  ", address(d.reputation));
-        console2.log("token              ", c.token);
+        console2.log("token              ", address(d.registry.token()));
         console2.log("market factory     ", c.marketFactory);
         console2.log("attester           ", c.attester);
         console2.log("guardian (0=none)  ", c.guardian);
@@ -228,6 +252,7 @@ contract DeploySeerNet is Script {
         console2.log("8004 reputation    ", c.reputation);
         console2.log("vetoSeconds        ", uint256(c.vetoSeconds));
         console2.log("challengeWindow    ", uint256(c.challengeWindow));
+        console2.log("maxWeight (0=none) ", uint256(c.maxWeight));
         console2.log("drand genesis      ", uint256(c.drandGenesis));
         console2.log("drand period       ", uint256(c.drandPeriod));
         if (!c.drandTest) {
@@ -293,7 +318,7 @@ contract DeploySeerNet is Script {
             block.chainid == c.chainId,
             "wrong chain: SEER_CHAIN_ID does not match the RPC"
         );
-        require(c.token.code.length != 0, "SEER_NET_TOKEN has no code");
+        require(c.newToken || c.token.code.length != 0, "SEER_NET_TOKEN has no code");
         require(PERMIT2.code.length != 0, "Permit2 has no code on this chain");
         require(c.marketFactory.code.length != 0, "SEER_MARKET_FACTORY has no code");
         require(c.attester != address(0), "SEER_ATTESTER is zero");
@@ -324,6 +349,10 @@ contract DeploySeerNet is Script {
         require(c.challengeWindow != 0, "SEER_CHALLENGE_SECONDS is zero");
         require(
             c.lock != 0 && c.lock <= c.minStake, "SEER_LOCK must be 1..SEER_MIN_STAKE"
+        );
+        require(
+            c.maxWeight == 0 || c.maxWeight >= c.minStake,
+            "SEER_MAX_WEIGHT must be 0 or at least SEER_MIN_STAKE"
         );
         // The unbond must cover a whole vote: a lock is never released before claims.
         require(c.unbond >= 1 days, "SEER_UNBOND is too short");
@@ -365,8 +394,13 @@ contract DeploySeerNet is Script {
 
     /// @dev Called by run() under broadcast, and by tests directly.
     function deploy(Config memory c) public returns (Deployed memory d) {
+        address token = c.token;
+        if (c.newToken) {
+            d.mockToken = new MockUSDG();
+            token = address(d.mockToken);
+        }
         d.registry = new SeerAgentRegistry(
-            IERC20(c.token),
+            IERC20(token),
             c.identity,
             c.minStake,
             c.lock,
@@ -374,7 +408,8 @@ contract DeploySeerNet is Script {
             c.unbond,
             c.strikeLimit,
             c.strikeWindow,
-            c.coolOff
+            c.coolOff,
+            c.maxWeight
         );
         d.panel = new SeerNetPanel(
             address(d.registry),

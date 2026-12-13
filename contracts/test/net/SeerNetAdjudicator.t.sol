@@ -866,9 +866,9 @@ contract SeerNetAdjudicatorTest is NetBase {
 
     // ─── claims ────────────────────────────────────────────────────
 
-    /// Winners share the bounty per seat; the minority is unlocked with a strike and
-    /// no slash; a missed reveal is slashed (its seats) into the pool; winners take
-    /// that later.
+    /// Winners share the bounty per seat; the honest minority is unlocked with a
+    /// lost vote, no slash and no strike; a missed reveal is slashed (its seats) into
+    /// the pool with a strike; winners take that later.
     function test_claim_allCases() public {
         _open(BOUNTY);
         address[] memory who = new address[](4);
@@ -891,10 +891,15 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(v, 1);
         assertEq(w, 1);
 
+        (, uint8 r2) = votes.resultOf(m, agents[2]);
+        assertEq(r2, 2); // C_WRONG
         payouts.claim(m, agents[2]); // minority
         assertEq(usdg.balanceOf(agents[2]), 0);
         assertEq(_free(agents[2]), STAKE);
-        assertEq(reg.strikesInWindow(agents[2]), 1);
+        assertEq(reg.strikesInWindow(agents[2]), 0); // no strike
+        (v, w,) = reg.trackRecord(agents[2]);
+        assertEq(v, 1); // a lost vote
+        assertEq(w, 0);
 
         payouts.claim(m, agents[4]); // missed reveal: both seats slashed
         (uint96 stake4,,,,,,,,) = reg.agents(agents[4]);

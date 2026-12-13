@@ -49,6 +49,8 @@ abstract contract PanelBase is Test {
     uint64 internal constant T0 = 1_800_000_000; // a whole hour
     uint96 internal MIN = 100e6;
     uint96 internal LOCK = 20e6;
+    /// The registry's MAX_WEIGHT (0 = no cap).
+    uint96 internal MAX_W = 0;
     uint64 internal constant SENIORITY = 1 days;
 
     MockUSDG internal usdg;
@@ -70,7 +72,8 @@ abstract contract PanelBase is Test {
             2 days,
             3,
             30 days,
-            7 days
+            7 days,
+            MAX_W
         );
         panel = new SeerNetPanel(
             address(reg),

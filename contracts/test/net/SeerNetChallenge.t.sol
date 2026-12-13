@@ -89,7 +89,8 @@ contract MockReputation is IReputationRegistry {
 ///         safety period, payouts after a reversal, callbacks, reputation writes.
 contract SeerNetChallengeTest is NetBase {
     address internal constant CHAL = address(0xC4A1);
-    uint96 internal constant BOND = BOUNTY / 10; // 3 USDG
+    /// A tenth of the bounty is 3 USDG, below the floor: the bond is one LOCK.
+    uint96 internal constant BOND = LOCK; // 20 USDG
 
     function setUp() public override {
         super.setUp();
@@ -162,16 +163,23 @@ contract SeerNetChallengeTest is NetBase {
 
     function test_bond_scalesWithBountyInBounds() public {
         _mint(CREATOR, 1_000e6);
+        _mint(CREATOR, 1_000e6);
         _open(0);
-        assertEq(payouts.bondOf(m), LOCK / 20); // floor: 1 USDG
+        assertEq(payouts.bondOf(m), LOCK); // floor: one lock (20 USDG)
+        assertEq(payouts.BOND_MIN_LOCKS(), 1);
+        assertEq(payouts.BOND_MAX_LOCKS(), 5);
         address m2 = _market();
         vm.prank(CREATOR);
-        votes.openNet(m2, _cfg(0, 1_000e6), 0, "");
-        assertEq(payouts.bondOf(m2), LOCK / 2); // cap: 10 USDG, below the lock
+        votes.openNet(m2, _cfg(0, 1_100e6), 0, "");
+        assertEq(payouts.bondOf(m2), 5 * LOCK); // cap: 100 USDG
         address m3 = _market();
         vm.prank(CREATOR);
         votes.openNet(m3, _cfg(0, BOUNTY), 0, "");
-        assertEq(payouts.bondOf(m3), BOND);
+        assertEq(payouts.bondOf(m3), BOND); // 3 USDG is below the floor
+        address m4 = _market();
+        vm.prank(CREATOR);
+        votes.openNet(m4, _cfg(0, 500e6), 0, "");
+        assertEq(payouts.bondOf(m4), 50e6); // in bounds: a tenth of the bounty
     }
 
     // ─── challenge rules ───────────────────────────────────────────
@@ -339,14 +347,19 @@ contract SeerNetChallengeTest is NetBase {
         for (uint256 i; i < 3; ++i) assertEq(_free(agents[i]), STAKE - 2 * LOCK);
         // No winner: the creator reclaims the money of the market (bounty + halves).
         payouts.reclaimBounty(m);
-        // IMD settled the market: STRANGER, who paid IMD, gets half of the 6 seats.
-        // The challenger was right (F != YES): it gets only its bond back.
+        // IMD settled the market. The reward is half of the 6 seats (3 LOCK). The
+        // challenger was right (F != YES): it gets CHALLENGER_SHARE_BPS of it, and
+        // STRANGER, who paid IMD, the rest.
+        vm.expectEmit(address(payouts));
+        emit ISeerNet.RewardClaimed(m, STRANGER, 3 * LOCK / 2);
+        vm.expectEmit(address(payouts));
+        emit ISeerNet.RewardClaimed(m, CHAL, 3 * LOCK / 2);
         payouts.claimReward(m, "c-1");
-        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK);
+        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK / 2);
         vm.expectEmit(address(payouts));
         emit ISeerNet.RewardClaimed(m, CHAL, BOND);
         payouts.claimBond(m);
-        assertEq(usdg.balanceOf(CHAL), 100e6);
+        assertEq(usdg.balanceOf(CHAL), 100e6 + 3 * LOCK / 2);
         vm.expectRevert(ISeerNet.NothingToClaim.selector);
         payouts.claimBond(m);
         assertEq(usdg.balanceOf(address(payouts)), 0);
@@ -526,6 +539,155 @@ contract SeerNetChallengeTest is NetBase {
         payouts.claimReward(m, "c-1");
     }
 
+    // ─── reward split (challenger share) ───────────────────────────
+
+    /// Right challenger, IMD answer: the reward splits CHALLENGER_SHARE_BPS to the
+    /// challenger and the rest to the IMD committer. Reward that comes from later
+    /// claims splits the same way, and the parts add up to `reward` exactly.
+    function test_rewardSplit_rightChallengerWithImd() public {
+        _rightChallengeThenImd();
+        assertEq(payouts.CHALLENGER_SHARE_BPS(), 5000);
+        payouts.claim(m, agents[0]); // reward: LOCK (half of 2 seats)
+        // Without the request id: only the challenger's part.
+        payouts.claimReward(m, bytes32(0));
+        assertEq(usdg.balanceOf(CHAL), 100e6 - BOND + LOCK / 2);
+        assertEq(payouts.moneyOf(m).challengerPaid, LOCK / 2);
+        vm.expectRevert(ISeerNet.NothingToClaim.selector);
+        payouts.claimReward(m, "x");
+        payouts.claim(m, agents[1]); // reward: 2 LOCK
+        payouts.claimReward(m, "c-1"); // committer LOCK, challenger LOCK / 2
+        assertEq(usdg.balanceOf(STRANGER), LOCK);
+        assertEq(usdg.balanceOf(CHAL), 100e6 - BOND + LOCK);
+        payouts.claim(m, agents[2]); // reward: 3 LOCK
+        payouts.claimReward(m, "c-1");
+        SeerNetPayouts.Money memory mo = payouts.moneyOf(m);
+        assertEq(mo.reward, 3 * LOCK);
+        assertEq(mo.rewardPaid, 3 * LOCK);
+        assertEq(mo.challengerPaid, 3 * LOCK / 2);
+        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK / 2);
+        assertEq(usdg.balanceOf(CHAL), 100e6 - BOND + 3 * LOCK / 2);
+        payouts.claimBond(m);
+        assertEq(usdg.balanceOf(CHAL), 100e6 + 3 * LOCK / 2);
+        vm.expectRevert(ISeerNet.NothingToClaim.selector);
+        payouts.claimReward(m, "c-1");
+        payouts.reclaimBounty(m);
+        assertEq(usdg.balanceOf(address(payouts)), _owed());
+        assertEq(_owed(), 0);
+    }
+
+    /// A challenge, a re-vote with no agreement, then IMD says NO (right).
+    function _rightChallengeThenImd() internal {
+        _yesAnswer();
+        _challenge();
+        _drawFor(_first(3));
+        _round(_outs(YES, 0, 0)); // one reveal: below MIN_RESEATS
+        votes.finalize(m);
+        _imd(STRANGER, "c-1", 0); // IMD: NO, the challenge was right
+        _settle();
+    }
+
+    /// Wrong challenger, IMD answer: the re-vote reversed YES to NO, then IMD said
+    /// YES. The re-vote NO majority is slashed; the whole reward goes to the IMD
+    /// committer, and the bond goes to the winners.
+    function test_rewardSplit_wrongChallengerWithImd() public {
+        _yesAnswer();
+        _challenge();
+        _round(_outs6(0, 0, 0, NO, NO, NO));
+        votes.finalize(m);
+        assertEq(adj.getMarketState(m).outcome, 0); // reversed to NO
+        _imd(STRANGER, "c-1", 1); // IMD: YES, the challenge was wrong
+        _settle();
+        assertEq(adj.getMarketState(m).outcome, 1);
+        for (uint256 i = 3; i < 6; ++i) {
+            (, uint8 r) = votes.resultOf(m, agents[i]);
+            assertEq(r, votes.C_REVERSED());
+        }
+        _claimAll();
+        // 3 x 4 seats slashed: half (6 LOCK) to the reward.
+        assertEq(payouts.moneyOf(m).reward, 6 * LOCK);
+        vm.expectRevert(ISeerNet.NotRewarded.selector);
+        payouts.claimReward(m, bytes32(0)); // no challenger part
+        payouts.claimReward(m, "c-1");
+        assertEq(usdg.balanceOf(STRANGER), 6 * LOCK);
+        assertEq(usdg.balanceOf(CHAL), 100e6 - BOND);
+        assertEq(payouts.moneyOf(m).challengerPaid, 0);
+        vm.expectRevert(ISeerNet.NothingToClaim.selector);
+        payouts.claimBond(m);
+        // Winners (agents 0..2) share bounty + 6 LOCK + the bond (claim again for
+        // the money that came in after their first claim).
+        for (uint256 i; i < 3; ++i) {
+            payouts.claim(m, agents[i]);
+            assertEq(usdg.balanceOf(agents[i]), (BOUNTY + 6 * LOCK + BOND) / 3);
+        }
+        assertEq(usdg.balanceOf(address(payouts)), _owed());
+    }
+
+    /// No challenge, IMD answer: the whole reward goes to the committer.
+    function test_rewardSplit_noChallengeImdAnswer() public {
+        _yesAnswer();
+        _imd(STRANGER, "c-1", 0);
+        _settle();
+        _claimAll();
+        payouts.claimReward(m, "c-1");
+        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK);
+        SeerNetPayouts.Money memory mo = payouts.moneyOf(m);
+        assertEq(mo.rewardPaid, mo.reward);
+        assertEq(mo.challengerPaid, 0);
+    }
+
+    /// No challenge, no IMD answer: no reward (none is collected) and no claim.
+    function test_rewardSplit_noChallengeNoImd() public {
+        _yesAnswer();
+        _settle();
+        _claimAll();
+        assertEq(payouts.moneyOf(m).reward, 0);
+        vm.expectRevert(ISeerNet.NotRewarded.selector);
+        payouts.claimReward(m, bytes32(0));
+    }
+
+    /// Fuzz the split with any reward, paid in two steps and in any call order:
+    /// the challenger gets floor(reward * BPS / 10,000), the committer the rest
+    /// (the rounding unit), nothing is lost or paid twice. The reward is written
+    /// with vm.store (Money slot +1, bytes 12..23), and the tokens minted to match.
+    /// forge-config: default.fuzz.runs = 64
+    function testFuzz_rewardSplit_exact(uint96 r1, uint96 r2, bool chFirst) public {
+        r1 = uint96(bound(r1, 0, 1e15));
+        r2 = uint96(bound(r2, 0, 1e15));
+        _rightChallengeThenImd();
+        _claimAll();
+        _addReward(r1);
+        _claimEither(chFirst);
+        _addReward(r2);
+        _claimEither(!chFirst);
+        SeerNetPayouts.Money memory mo = payouts.moneyOf(m);
+        uint256 ch = uint256(mo.reward) * payouts.CHALLENGER_SHARE_BPS() / 10_000;
+        assertEq(mo.rewardPaid, mo.reward);
+        assertEq(mo.challengerPaid, ch);
+        assertEq(usdg.balanceOf(CHAL), 100e6 - BOND + ch);
+        assertEq(usdg.balanceOf(STRANGER), mo.reward - ch);
+        assertEq(usdg.balanceOf(address(payouts)), _owed());
+    }
+
+    function _addReward(uint96 add) internal {
+        bytes32 slot = bytes32(uint256(keccak256(abi.encode(m, uint256(2)))) + 1);
+        uint256 w = uint256(vm.load(address(payouts), slot));
+        uint256 r = (w >> 96) & type(uint96).max;
+        w = (w & ~(uint256(type(uint96).max) << 96)) | ((r + add) << 96);
+        vm.store(address(payouts), slot, bytes32(w));
+        _mint(address(payouts), add);
+        assertEq(payouts.moneyOf(m).reward, r + add);
+    }
+
+    function _claimEither(bool chOnly) internal {
+        SeerNetPayouts.Money memory mo = payouts.moneyOf(m);
+        if (chOnly) {
+            try payouts.claimReward(m, bytes32(0)) {} catch {}
+        }
+        if (mo.reward != payouts.moneyOf(m).rewardPaid) {
+            try payouts.claimReward(m, "c-1") {} catch {}
+        }
+    }
+
     /// The claim applies the slash itself: claiming first cannot dodge it.
     /// An attested-majority owner that reports its own re-vote commit as a leak
     /// still loses its majority seats when the re-vote reverses the answer.
@@ -589,14 +751,18 @@ contract SeerNetChallengeTest is NetBase {
         _claimAll();
         for (uint256 i; i < 3; ++i) {
             assertEq(_free(agents[i]), STAKE);
-            assertEq(reg.strikesInWindow(agents[i]), 1); // wrong vote: a strike only
+            // An honest minority after a veto: a lost vote, no slash, no strike.
+            assertEq(reg.strikesInWindow(agents[i]), 0);
+            (uint32 nv, uint32 nw,) = reg.trackRecord(agents[i]);
+            assertEq(nv, 1);
+            assertEq(nw, 0);
         }
     }
 
     /// A majority that challenges its own answer and gets it upheld loses the bond.
     function test_selfChallenge_losesBond() public {
         _yesAnswer();
-        _mint(agents[0], 10e6);
+        _mint(agents[0], BOND);
         vm.startPrank(agents[0]);
         usdg.approve(address(payouts), type(uint256).max);
         votes.challenge(m, EV, "");
@@ -605,21 +771,24 @@ contract SeerNetChallengeTest is NetBase {
         _claimAll();
         // Agent 0 paid BOND and gets back a third of (bounty + bond).
         uint256 got = usdg.balanceOf(agents[0]);
-        assertEq(got, 10e6 - BOND + (BOUNTY + BOND) / 3);
-        assertLt(got, 10e6 + BOUNTY / 3); // worse than no challenge
+        assertEq(got, (BOUNTY + BOND) / 3);
+        assertLt(got, BOND + BOUNTY / 3); // worse than no challenge
+        vm.expectRevert(ISeerNet.NotRewarded.selector); // a wrong challenge
+        payouts.claimReward(m, bytes32(0));
     }
 
     // ─── review fixes ──────────────────────────────────────────────
 
     /// A cartel that holds the quorum attests a wrong YES. A stranger commits an IMD
     /// request. The cartel challenges its own answer (which also blocks honest
-    /// challengers) and then switches to NO in the re-vote. It is still slashed,
-    /// the stranger who paid IMD gets the reward, and the cartel gets only its bond.
+    /// challengers) and then switches to NO in the re-vote. It is still slashed.
+    /// Its challenge was right, so it gets its bond and the challenger share of the
+    /// reward back, but it still loses most of its slashed seats.
     function test_selfChallengeAndSwitch_cartelStillSlashed() public {
         _yesAnswer();
         vm.prank(STRANGER);
         adj.commitRequest(m, "c-1");
-        _mint(agents[0], 10e6);
+        _mint(agents[0], BOND);
         vm.startPrank(agents[0]);
         usdg.approve(address(payouts), type(uint256).max);
         votes.challenge(m, EV, "");
@@ -642,12 +811,20 @@ contract SeerNetChallengeTest is NetBase {
             assertEq(_free(agents[i]), STAKE - 2 * LOCK);
             assertEq(reg.strikesInWindow(agents[i]), 1);
         }
-        // The cartel's challenger cannot take the reward; the IMD payer can.
+        // Reward 3 LOCK: half to the IMD payer, half to the (cartel) challenger.
+        // Without the request id, only the challenger part is paid.
+        payouts.claimReward(m, "nope");
+        assertEq(usdg.balanceOf(agents[0]), 3 * LOCK / 2);
+        assertEq(usdg.balanceOf(STRANGER), 0);
         payouts.claimReward(m, "c-1");
-        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK);
+        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK / 2);
         payouts.claimBond(m);
-        // Agent 0 ends with its 10 USDG (bond back), and lost its lock.
-        assertEq(usdg.balanceOf(agents[0]), 10e6);
+        // Agent 0 has its bond back and 1.5 LOCK; the cartel lost 6 LOCK of stake.
+        assertEq(usdg.balanceOf(agents[0]), BOND + 3 * LOCK / 2);
+        uint256 cartelStake;
+        for (uint256 i; i < 3; ++i) cartelStake += reg.freeStake(agents[i]);
+        assertEq(cartelStake, 3 * STAKE - 6 * LOCK);
+        assertLt(usdg.balanceOf(agents[0]) - BOND, 6 * LOCK);
         // No winner: the creator reclaims bounty + three half-locks.
         payouts.reclaimBounty(m);
         assertEq(usdg.balanceOf(address(payouts)), 0);

@@ -61,7 +61,8 @@ abstract contract RegistryBase is Test {
             UNBOND,
             LIMIT,
             WINDOW,
-            COOL
+            COOL,
+            0
         );
     }
 
@@ -99,19 +100,25 @@ contract SeerAgentRegistryTest is RegistryBase {
 
     function test_constructor_badConfig() public {
         vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
-        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, 0, 1, 1, 3, 1, 1);
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, 0, 1, 1, 3, 1, 1, 0);
         vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
         new SeerAgentRegistry(
-            IERC20(address(usdg)), address(0), MIN, MIN + 1, 1, 1, 3, 1, 1
+            IERC20(address(usdg)), address(0), MIN, MIN + 1, 1, 1, 3, 1, 1, 0
         );
         vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
-        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 0, 1, 1);
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 0, 1, 1, 0);
         vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
-        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 9, 1, 1);
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 9, 1, 1, 0);
         vm.expectRevert(ISeerAgentRegistry.ZeroAddress.selector);
-        new SeerAgentRegistry(IERC20(address(0)), address(0), MIN, LOCK, 1, 1, 3, 1, 1);
-        // LOCK == MIN_STAKE and STRIKE_LIMIT 8 are allowed.
-        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, MIN, 1, 1, 8, 1, 1);
+        new SeerAgentRegistry(IERC20(address(0)), address(0), MIN, LOCK, 1, 1, 3, 1, 1, 0);
+        // A weight cap below MIN_STAKE.
+        vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
+        new SeerAgentRegistry(
+            IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 3, 1, 1, MIN - 1
+        );
+        // LOCK == MIN_STAKE, STRIKE_LIMIT 8 and a cap of MIN_STAKE are allowed.
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, MIN, 1, 1, 8, 1, 1, 0);
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, MIN, 1, 1, 8, 1, 1, MIN);
     }
 
     // ------------------------------------------------------------ join / topUp

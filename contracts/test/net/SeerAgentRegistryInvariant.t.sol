@@ -202,7 +202,8 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
             14 days,
             3,
             30 days,
-            7 days
+            7 days,
+            _maxWeight()
         );
         address[] memory s = new address[](2);
         s[0] = makeAddr("slasherA");
@@ -214,6 +215,10 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
         // One fixed sender. The handler pranks the real callers. On the default fork a
         // random sender costs one RPC call each.
         targetSender(makeAddr("fuzzSender"));
+    }
+
+    function _maxWeight() internal pure virtual returns (uint96) {
+        return 0;
     }
 
     function _sum() internal view returns (uint256 stakeSum) {
@@ -288,7 +293,7 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
     }
 
     /// The panel's tree total is the sum of the stored weights, and each owner's
-    /// tree entry is its stored weight: 0 or its whole stake.
+    /// tree entry is its stored weight: 0 or its stake capped at MAX_WEIGHT.
     function invariant_treeTotalEqWeights() public view {
         uint256 n = handler.ownerCount();
         uint256 sum;
@@ -297,9 +302,19 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
             (uint96 stake,,,,, uint96 w,,,) = reg.agents(o);
             assertEq(panel.stakeOf(o), w);
             assertEq(reg.weightOf(o), w);
-            assertTrue(w == 0 || w == stake);
+            uint96 cap = reg.MAX_WEIGHT();
+            assertTrue(w == 0 || w == (cap != 0 && stake > cap ? cap : stake));
             sum += w;
         }
         assertEq(panel.total(), sum);
+    }
+}
+
+/// @notice The registry invariants with a weight cap of 150 USDG (MIN_STAKE 100).
+/// forge-config: default.invariant.runs = 64
+/// forge-config: default.invariant.depth = 100
+contract SeerAgentRegistryCapInvariant is SeerAgentRegistryInvariant {
+    function _maxWeight() internal pure override returns (uint96) {
+        return 150e6;
     }
 }

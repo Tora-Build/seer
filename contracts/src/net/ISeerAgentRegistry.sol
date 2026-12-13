@@ -37,6 +37,9 @@ interface ISeerAgentRegistry {
     error BadSignature();
     error Frozen();
     error BadPanel();
+    /// @notice An EIP-3009 pull did not move the full amount (for example a used
+    ///         nonce on a Paxos token, which returns with no transfer).
+    error NotPaid();
 
     // ---------------------------------------------------------------- events
 
@@ -101,9 +104,9 @@ interface ISeerAgentRegistry {
     /// @notice The panel that holds the stake tree (0 until bindSlashers).
     function panel() external view returns (address);
 
-    /// @notice The draw weight last sent to the panel: the stake while the owner
-    ///         is joined for SENIORITY or longer, not exiting, not cooling and at
-    ///         MIN_STAKE or more, else 0.
+    /// @notice The draw weight last sent to the panel: the stake, capped at
+    ///         MAX_WEIGHT (0 = no cap), while the owner is joined for SENIORITY or
+    ///         longer, not exiting, not cooling and at MIN_STAKE or more, else 0.
     function weightOf(address owner) external view returns (uint96);
 
     /// @notice True if the owner can take one seat (LOCK) for a vote with this
@@ -135,4 +138,5 @@ interface ISeerAgentRegistry {
     function LOCK() external view returns (uint96);
     function MIN_STAKE() external view returns (uint96);
     function SENIORITY() external view returns (uint64);
+    function MAX_WEIGHT() external view returns (uint96);
 }

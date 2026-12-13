@@ -66,6 +66,10 @@ contract DeploySeerNetForkTest is NodeAFork {
         vm.expectRevert();
         d.panel.verifyBeacon(34766535, bad);
         assertEq(address(d.registry.token()), MOCK_USDG);
+        assertFalse(c.newToken);
+        assertEq(address(d.mockToken), address(0));
+        assertEq(c.maxWeight, 1000e6);
+        assertEq(d.registry.MAX_WEIGHT(), 1000e6);
         assertEq(d.registry.IDENTITY(), IDENTITY);
         assertEq(d.registry.UNBOND(), 2 days);
         assertEq(address(d.adjudicator.registry()), address(d.registry));
@@ -114,6 +118,41 @@ contract DeploySeerNetForkTest is NodeAFork {
         c = script.config();
         c.identity = address(0xBEEF);
         vm.expectRevert(bytes("SEER_8004_IDENTITY has no code"));
+        script.check(c);
+    }
+
+    /// SEER_NET_TOKEN unset or "new": the script deploys a new MockUSDG and every
+    /// contract uses it. Set in memory (an env change would leak into other tests).
+    function test_fork_newMockToken() public {
+        (address t, bool fresh) = script.parseToken("new");
+        assertTrue(fresh);
+        assertEq(t, address(0));
+        (t, fresh) = script.parseToken("");
+        assertTrue(fresh);
+        (t, fresh) = script.parseToken(vm.toString(MOCK_USDG));
+        assertFalse(fresh);
+        assertEq(t, MOCK_USDG);
+
+        DeploySeerNet.Config memory c = script.config();
+        c.token = address(0);
+        c.newToken = true;
+        script.check(c);
+        DeploySeerNet.Deployed memory d = script.deploy(c);
+        assertTrue(address(d.mockToken) != address(0));
+        assertTrue(address(d.mockToken) != MOCK_USDG);
+        assertEq(address(d.registry.token()), address(d.mockToken));
+        assertEq(address(d.payouts.token()), address(d.mockToken));
+        assertEq(d.mockToken.decimals(), 6);
+        assertEq(d.mockToken.symbol(), "USDG");
+        assertEq(d.mockToken.name(), "Mock USDG");
+    }
+
+    function test_fork_checkRefusesBadWeightCap() public {
+        DeploySeerNet.Config memory c = script.config();
+        c.maxWeight = c.minStake - 1;
+        vm.expectRevert(bytes("SEER_MAX_WEIGHT must be 0 or at least SEER_MIN_STAKE"));
+        script.check(c);
+        c.maxWeight = 0;
         script.check(c);
     }
 

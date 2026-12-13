@@ -53,7 +53,7 @@ contract SeerNetForkTest is NodeAFork {
 
     function setUp() public override {
         super.setUp();
-        reg = new SeerAgentRegistry(IERC20(address(stable)), address(0), 100e6, 20e6, 1 days, 2 days, 3, 30 days, 7 days);
+        reg = new SeerAgentRegistry(IERC20(address(stable)), address(0), 100e6, 20e6, 1 days, 2 days, 3, 30 days, 7 days, 0);
         panel = new SeerNetPanel(
             address(reg),
             DrandTestKey.PK,
@@ -207,7 +207,7 @@ contract SeerNetForkTest is NodeAFork {
         address market = _create();
         _vote(market, 1); // network says YES
         address chal = address(0xC4A1);
-        stable.mint(chal, 10e6);
+        stable.mint(chal, 20e6); // the bond floor: one LOCK
         vm.startPrank(chal);
         stable.approve(address(payouts), type(uint256).max);
         votes.challenge(market, EV, "");
@@ -228,7 +228,7 @@ contract SeerNetForkTest is NodeAFork {
         uint256 half = uint256(votes.LOCK()) / 2;
         payouts.claimReward(market, bytes32(0)); // no IMD answer: the challenger
         payouts.claimBond(market); // right: bond back
-        assertEq(stable.balanceOf(chal), 10e6 + d0.filled * half);
+        assertEq(stable.balanceOf(chal), 20e6 + d0.filled * half);
     }
 
     /// publishReputation writes to the real ERC-8004 ReputationRegistry (v2.0.0)

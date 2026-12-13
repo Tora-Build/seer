@@ -26,7 +26,8 @@ contract SeerAgentRegistryForkTest is Test {
     function setUp() public {
         if (block.chainid != 46630) vm.skip(true);
         reg = new SeerAgentRegistry(
-            IERC20(USDG), IDENTITY, 100e6, 20e6, 1 days, 14 days, 3, 30 days, 7 days
+            IERC20(USDG), IDENTITY, 100e6, 20e6, 1 days, 14 days, 3, 30 days, 7 days,
+            0
         );
     }
 
@@ -116,7 +117,8 @@ contract SeerAgentRegistryForkTest is Test {
     function test_fork_joinWithRealUsdg3009() public {
         (address o, uint256 pk) = makeAddrAndKey("fork3009Owner");
         SeerAgentRegistry r3009 = new SeerAgentRegistry(
-            IERC20(REAL_USDG), IDENTITY, 100e6, 20e6, 1 days, 2 days, 3, 30 days, 7 days
+            IERC20(REAL_USDG), IDENTITY, 100e6, 20e6, 1 days, 2 days, 3, 30 days, 7 days,
+            0
         );
         try this.dealUsdg(o, 100e6) {}
         catch {

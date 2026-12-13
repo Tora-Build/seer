@@ -119,13 +119,13 @@ contract TreeHandler is Test {
 
 /// @notice The panel's tree total is always the sum of the registry's stored
 ///         weights, and each owner's tree weight is its stored weight (0 or its
-///         whole stake).
+///         stake capped at MAX_WEIGHT).
 /// forge-config: default.invariant.runs = 64
 /// forge-config: default.invariant.depth = 100
 contract SeerNetPanelInvariantTest is PanelBase {
     TreeHandler internal handler;
 
-    function setUp() public override {
+    function setUp() public virtual override {
         super.setUp();
         handler = new TreeHandler(reg, panel, usdg, SLASHER);
         targetContract(address(handler));
@@ -139,7 +139,10 @@ contract SeerNetPanelInvariantTest is PanelBase {
             address o = handler.owners(i);
             (uint96 stake,, uint64 joinedAt,,, uint96 w,,,) = reg.agents(o);
             assertEq(panel.stakeOf(o), w);
-            assertTrue(w == 0 || w == stake);
+            uint96 cap = reg.MAX_WEIGHT();
+            uint96 want = cap != 0 && stake > cap ? cap : stake;
+            assertTrue(w == 0 || w == want);
+            assertTrue(cap == 0 || w <= cap);
             // Weight only once SENIORITY old.
             assertTrue(w == 0 || uint256(joinedAt) + SENIORITY <= block.timestamp);
             sum += w;
@@ -163,5 +166,18 @@ contract SeerNetPanelInvariantTest is PanelBase {
         for (uint256 i; i < n.length; ++i) {
             console.log(n[i], handler.ok(bytes32(bytes(n[i]))));
         }
+    }
+}
+
+/// @notice The same invariant with a weight cap (MAX_WEIGHT 300 USDG, MIN_STAKE
+///         100 USDG), so many owners sit above the cap: the tree total is the sum
+///         of the capped weights and never holds more than the cap per owner.
+/// forge-config: default.invariant.runs = 64
+/// forge-config: default.invariant.depth = 100
+contract SeerNetPanelCapInvariantTest is SeerNetPanelInvariantTest {
+    function setUp() public override {
+        MAX_W = 300e6;
+        super.setUp();
+        assertEq(reg.MAX_WEIGHT(), 300e6);
     }
 }

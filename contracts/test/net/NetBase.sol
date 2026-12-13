@@ -87,7 +87,9 @@ abstract contract NetBase is Test {
     function setUp() public virtual {
         vm.warp(1_800_000_000);
         usdg = _newToken();
-        reg = new SeerAgentRegistry(usdg, address(0), MIN, LOCK, 1 days, 2 days, 3, 30 days, 7 days);
+        reg = new SeerAgentRegistry(
+            usdg, address(0), MIN, LOCK, 1 days, 2 days, 3, 30 days, 7 days, _maxWeight()
+        );
         panel = MockPanel(_makePanel());
         payouts = new SeerNetPayouts(reg);
         adj = _newAdjudicator(NET_VETO);
@@ -112,6 +114,11 @@ abstract contract NetBase is Test {
         _mint(CREATOR, 1_000e6);
         vm.prank(CREATOR);
         usdg.approve(address(payouts), type(uint256).max);
+    }
+
+    /// The registry's MAX_WEIGHT (0 = no cap).
+    function _maxWeight() internal virtual returns (uint96) {
+        return 0;
     }
 
     /// The panel: a MockPanel here. SeerNetFlow.t.sol makes a real SeerNetPanel. Its

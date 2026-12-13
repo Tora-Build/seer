@@ -7,19 +7,9 @@ import {
 } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {IIdentityRegistry} from "src/net/IIdentityRegistry.sol";
-
-/// @notice Plain 6-decimal token with a public mint, like the testnet USDG.
-contract MockUSDG is ERC20 {
-    constructor() ERC20("Mock USDG", "USDG") {}
-
-    function decimals() public pure override returns (uint8) {
-        return 6;
-    }
-
-    function mint(address to, uint256 amount) external {
-        _mint(to, amount);
-    }
-}
+// The test token lives in src/mocks (the deploy script uses it too). Tests import
+// it from here.
+import {MockUSDG} from "src/mocks/MockUSDG.sol";
 
 /// @notice ERC-8004 IdentityRegistry stand-in: ownerOf reverts for an unknown id.
 contract MockIdentity is IIdentityRegistry {

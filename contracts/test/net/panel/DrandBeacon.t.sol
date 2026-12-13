@@ -183,7 +183,8 @@ contract DrandBeaconTest is Test {
             2 days,
             3,
             30 days,
-            7 days
+            7 days,
+            0
         );
         vm.warp(1_800_000_000);
         SeerNetPanel p =

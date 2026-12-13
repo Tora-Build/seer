@@ -42,7 +42,8 @@ contract SeerAgentRegistrySigTest is RegistryBase {
             UNBOND,
             LIMIT,
             WINDOW,
-            COOL
+            COOL,
+            0
         );
         gusd.mint(own, 1_000e6);
         usdg.mint(own, 1_000e6);

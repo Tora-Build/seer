@@ -25,11 +25,14 @@ import {ISeerNetPanel} from "src/net/ISeerNetPanel.sol";
  *  - An address is never both an owner and an operator.
  *  - The network payouts contract is the slasher. The deployer binds it and the
  *    panel one time. After that, there is no admin.
- *  - Draw weight: an agent's stake while it is joined for SENIORITY or longer,
- *    not exiting, not cooling off and at MIN_STAKE or more; else 0. Each change of
- *    the weight is sent to the panel's stake tree (SeerNetPanel.setStake). When
- *    the agent is SENIORITY old, and after a cool-off ends, anyone calls sync to
- *    put the agent in the tree.
+ *  - Draw weight: an agent's stake, capped at MAX_WEIGHT (0 = no cap), while it is
+ *    joined for SENIORITY or longer, not exiting, not cooling off and at MIN_STAKE
+ *    or more; else 0. Each change of the weight is sent to the panel's stake tree
+ *    (SeerNetPanel.setStake). When the agent is SENIORITY old, and after a
+ *    cool-off ends, anyone calls sync to put the agent in the tree. The cap only
+ *    limits the chance to be drawn. It does not limit the stake, the locks or the
+ *    seats an owner can take in one draw (free stake / LOCK), and lock() never
+ *    reads it.
  *  - Freeze: in a slot with a due panel draw, the panel is frozen for up to
  *    10 minutes. Then every call that can change a weight or free stake reverts
  *    with Frozen (join, top-up, withdraw, exit, credit, slash, strike, unlock,
@@ -140,6 +143,9 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     uint64 public immutable STRIKE_WINDOW;
     /// @notice Length of a cool-off.
     uint64 public immutable COOL_OFF;
+    /// @notice Largest draw weight of one owner (0 = no cap). More stake than this
+    ///         gives no more chance to be drawn.
+    uint96 public immutable MAX_WEIGHT;
     /// @notice The address that can call bindSlashers one time.
     address public immutable deployer;
 
@@ -188,11 +194,13 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         uint64 unbond_,
         uint8 strikeLimit_,
         uint64 strikeWindow_,
-        uint64 coolOff_
+        uint64 coolOff_,
+        uint96 maxWeight_
     ) EIP712("SeerAgentRegistry", "1") {
         if (address(token_) == address(0)) revert ZeroAddress();
         if (lock_ == 0 || lock_ > minStake_) revert BadConfig();
         if (strikeLimit_ == 0 || strikeLimit_ > 8) revert BadConfig();
+        if (maxWeight_ != 0 && maxWeight_ < minStake_) revert BadConfig();
         token = token_;
         IDENTITY = identity_;
         MIN_STAKE = minStake_;
@@ -202,6 +210,7 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
         STRIKE_LIMIT = strikeLimit_;
         STRIKE_WINDOW = strikeWindow_;
         COOL_OFF = coolOff_;
+        MAX_WEIGHT = maxWeight_;
         deployer = msg.sender;
     }
 
@@ -675,10 +684,13 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     }
 
     /// @dev Pulls with EIP-3009. The token checks the owner's signature and the
-    ///      nonce, and that this registry is the payee.
+    ///      nonce, and that this registry is the payee. A Paxos token (USDG) does not
+    ///      revert on a used nonce: it returns with no transfer. So the balance must
+    ///      grow by `amount`, else the call reverts (no stake without the tokens).
     function _receive(address owner, uint96 amount, bytes32 nonce, Auth calldata auth)
         internal
     {
+        uint256 before = token.balanceOf(address(this));
         IERC3009(address(token))
             .receiveWithAuthorization(
                 owner,
@@ -691,6 +703,7 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
                 auth.r,
                 auth.s
             );
+        if (token.balanceOf(address(this)) - before != amount) revert NotPaid();
     }
 
     /// @dev Pulls with Permit2. Permit2 checks the owner's signature (ECDSA or
@@ -783,12 +796,17 @@ contract SeerAgentRegistry is ISeerAgentRegistry, ReentrancyGuard, EIP712, Nonce
     /// @dev The draw weight rule.
     ///      An owner joins the tree only once it is SENIORITY old (sync then), so
     ///      new stake can never fill the tree with weight that cannot sit.
+    ///      The weight is min(stake, MAX_WEIGHT). MAX_WEIGHT is immutable and every
+    ///      stake change syncs, so the tree never holds more than the cap for one
+    ///      owner. lock() does not read the weight, so the cap never makes it revert.
     function _weight(Agent storage a) internal view returns (uint96) {
-        return a.joinedAt != 0 && a.exitAt == 0 && a.stake >= MIN_STAKE
-            && block.timestamp >= a.coolUntil
-            && block.timestamp >= uint256(a.joinedAt) + SENIORITY
-            ? a.stake
-            : 0;
+        if (
+            a.joinedAt == 0 || a.exitAt != 0 || a.stake < MIN_STAKE
+                || block.timestamp < a.coolUntil
+                || block.timestamp < uint256(a.joinedAt) + SENIORITY
+        ) return 0;
+        uint96 cap = MAX_WEIGHT;
+        return cap != 0 && a.stake > cap ? cap : a.stake;
     }
 
     /// @dev Sends a changed weight to the panel. Before the panel is bound, it

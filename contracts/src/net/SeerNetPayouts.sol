@@ -20,7 +20,8 @@ import {IPermit2} from "src/net/IPermit2.sol";
  *         contract so that SeerNetVotes stays under 24,576 bytes.
  *
  *  Money of one market: `collected` (the bounty, slashed seats, a lost bond) and
- *  `paid`; `reward` and `rewardPaid` for the IMD committer or the challenger. Every
+ *  `paid`; `reward` and `rewardPaid` for the IMD committer and a right challenger
+ *  (claimReward has the split). Every
  *  payout keeps paid <= collected, so each market is solvent alone. Payouts are
  *  pull claims; a failed transfer in one claim never blocks another.
  *
@@ -42,6 +43,14 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     /// @notice After the market timeout, winners have this long before a reclaim
     ///         can take money they did not claim.
     uint64 public constant CLAIM_WINDOW = 30 days;
+    /// @notice A right challenger's part of the reward when an IMD answer settled
+    ///         the market, in basis points of 10,000. The IMD committer gets the
+    ///         rest (and the rounding unit).
+    uint16 public constant CHALLENGER_SHARE_BPS = 5000;
+    /// @notice The challenge bond is a tenth of the bounty, from BOND_MIN_LOCKS
+    ///         to BOND_MAX_LOCKS times LOCK.
+    uint96 public constant BOND_MIN_LOCKS = 1;
+    uint96 public constant BOND_MAX_LOCKS = 5;
 
     IPermit2 public constant PERMIT2 =
         IPermit2(0x000000000022D473030F116dDEE9F6B43aC78BA3);
@@ -80,11 +89,12 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
         uint96 bounty; // what the creator paid in
         uint96 collected; // bounty plus slashed seats plus a lost bond
         uint96 paid; // paid out of `collected` (winners and reclaims)
-        uint96 reward; // for the IMD committer of the final answer, else the challenger
-        uint96 rewardPaid;
+        uint96 reward; // for the IMD committer and a right challenger (claimReward)
+        uint96 rewardPaid; // all reward paid (both parts)
         uint96 bond; // 0 once it went to `collected` or back (claimBond)
         bool bondDone; // the bond is settled
         uint16 minusSeats; // seats in lastFin that are not winners
+        uint96 challengerPaid; // the challenger's part of rewardPaid
     }
 
     /// @notice One owner on one market.
@@ -270,10 +280,15 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     ///          - the attested answer that the final outcome reversed: its seats
     ///            are slashed (half to the reward, half to the market's money), a
     ///            lost vote and a strike;
-    ///          - another outcome: no pay, a strike (an honest minority is not
-    ///            slashed);
+    ///          - another valid outcome (an honest minority, C_WRONG): no pay, a
+    ///            lost vote in the track record, no slash and NO strike. A strike
+    ///            would push independent agents to copy the expected majority or
+    ///            to skip; the seat lock and the 2/3 rule already make a lazy vote
+    ///            cost the share it does not win;
     ///          - no-show, TOO_EARLY, an earlier round, or a timeout: unlock only.
-    ///         It also applies one strike for each no-show round not struck yet.
+    ///         Strikes stay for a missed reveal (an unrevealed or invalid vote), a
+    ///         reversed attested majority, a leak and a no-show. It also applies
+    ///         one strike for each no-show round not struck yet.
     ///         The rest of the lock is released. A winner may call again to take
     ///         its share of later money.
     function claim(address market, address owner)
@@ -332,7 +347,8 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
                 registry.tally(owner, r == C_WIN);
             }
             uint256 strikes = j.strikes;
-            if (r == C_MISSED || r == C_REVERSED || r == C_WRONG) ++strikes;
+            // No strike for C_WRONG (an honest minority): see the NatSpec above.
+            if (r == C_MISSED || r == C_REVERSED) ++strikes;
             // A leak of a later commit by a reversed attested majority.
             if (r == C_LEAKED && cut != 0) {
                 registry.tally(owner, false);
@@ -366,11 +382,21 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
         token.safeTransfer(b.creator, amount);
     }
 
-    /// @notice Pays the reward (half of each reversed-majority slash) to its owner:
-    ///         the committer of the IMD request whose answer settled the market
-    ///         (`requestId`, checked here); with no IMD answer, the challenger when
-    ///         the re-vote changed the answer. Anyone may call it. Call again for
-    ///         reward from later claims.
+    /// @notice Pays the reward (half of each reversed-majority slash). A challenge
+    ///         is right when the final outcome differs from the answer it
+    ///         challenged (as for the bond).
+    ///          - IMD answer settled the market, right challenge: the challenger
+    ///            gets CHALLENGER_SHARE_BPS (rounded down), the committer of that
+    ///            IMD request the rest (the rounding unit too);
+    ///          - IMD answer, no challenge or a wrong one: all to the committer;
+    ///          - no IMD answer, right challenge: all to the challenger;
+    ///          - else NotRewarded.
+    ///         The committer's part needs its `requestId` (checked here). With
+    ///         another requestId, only a right challenger's part is paid (else
+    ///         NotRewarded). Anyone may call it; money goes to its owners. Each
+    ///         part is cumulative (part of `reward` minus paid), so a call after
+    ///         later claims pays the new reward, and the two parts always add up
+    ///         to `reward` with no unit lost or paid twice.
     function claimReward(address market, bytes32 requestId)
         external
         nonReentrant
@@ -378,23 +404,41 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     {
         Money storage mo = _money[market];
         ISeerNetVotes.Book memory b = _sync(market, mo);
-        address to = b.challenger;
+        address ch = b.challenger;
+        // The same test as _settleBond (a timeout has no slash, so no reward).
+        bool right = ch != address(0) && b.fin != b.netOutcome;
+        uint96 reward = mo.reward;
+        uint96 chPart;
+        address com;
         uint32 rank = adjudicator.answerRankOf(market);
         if (rank != 0) {
-            // The IMD payer first: a challenger cannot take its reward.
             if (
-                adjudicator.commitRank(market, requestId) != rank
-                    || !adjudicator.spent(market, requestId)
-            ) revert ISeerNet.NotRewarded();
-            to = adjudicator.committerOf(market, requestId);
-        } else if (to == address(0) || b.fin == b.netOutcome) {
-            revert ISeerNet.NotRewarded();
+                adjudicator.commitRank(market, requestId) == rank
+                    && adjudicator.spent(market, requestId)
+            ) com = adjudicator.committerOf(market, requestId);
+            if (right) {
+                chPart = uint96(uint256(reward) * CHALLENGER_SHARE_BPS / 10_000);
+            }
+        } else if (right) {
+            chPart = reward;
         }
-        amount = mo.reward - mo.rewardPaid;
+        if (com == address(0) && !right) revert ISeerNet.NotRewarded();
+        uint96 chPaid = mo.challengerPaid;
+        uint96 toCh = right ? chPart - chPaid : 0;
+        // The committer's part (reward - chPart) minus what it was paid.
+        uint96 toCom = com != address(0) ? reward - chPart - (mo.rewardPaid - chPaid) : 0;
+        amount = toCh + toCom;
         if (amount == 0) revert ISeerNet.NothingToClaim();
-        mo.rewardPaid = mo.reward;
-        emit ISeerNet.RewardClaimed(market, to, amount);
-        token.safeTransfer(to, amount);
+        mo.challengerPaid = chPaid + toCh;
+        mo.rewardPaid += amount;
+        if (toCom != 0) {
+            emit ISeerNet.RewardClaimed(market, com, toCom);
+            token.safeTransfer(com, toCom);
+        }
+        if (toCh != 0) {
+            emit ISeerNet.RewardClaimed(market, ch, toCh);
+            token.safeTransfer(ch, toCh);
+        }
     }
 
     /// @notice Pays the bond back to the challenger when the final outcome differs
@@ -440,11 +484,17 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     // ---------------------------------------------------------------- views
 
     /// @notice The bond to challenge a market's network answer: a tenth of the
-    ///         bounty, at least LOCK / 20 and at most LOCK / 2.
+    ///         bounty, at least LOCK (BOND_MIN_LOCKS) and at most 5 * LOCK
+    ///         (BOND_MAX_LOCKS). A challenge forces a 15-seat re-vote, so it costs
+    ///         at least one seat lock.
     function bondOf(address market) public view returns (uint96 b) {
-        b = _money[market].bounty / 10;
-        if (b < LOCK / 20) b = LOCK / 20;
-        if (b > LOCK / 2) b = LOCK / 2;
+        uint256 x = _money[market].bounty / 10;
+        uint256 lo = uint256(BOND_MIN_LOCKS) * LOCK;
+        uint256 hi = uint256(BOND_MAX_LOCKS) * LOCK;
+        if (x < lo) x = lo;
+        if (x > hi) x = hi;
+        // LOCK <= MIN_STAKE, so 5 * LOCK fits a uint96 for any real token amount.
+        b = uint96(x);
     }
 
     /// @notice The EIP-3009 nonce the creator signs for openNet with how = 1. It
