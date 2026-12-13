@@ -872,6 +872,45 @@ contract SeerNetChallengeTest is NetBase {
         assertEq(usdg.balanceOf(address(payouts)), 0);
     }
 
+    /// A seated majority agent challenges its own answer and the re-vote reverses
+    /// it (YES -> NO) with no IMD answer. It gets the bond back and no reward: the
+    /// whole slash of the old majority goes to the new winners, so the reward is 0
+    /// and nothing stays in the contract.
+    function test_selfChallenge_reversedNoImd_cutToWinners() public {
+        _open(BOUNTY);
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        _mint(agents[0], BOND);
+        vm.startPrank(agents[0]);
+        usdg.approve(address(payouts), type(uint256).max);
+        votes.challenge(m, EV, "");
+        vm.stopPrank();
+        assertTrue(payouts.moneyOf(m).selfChallenge);
+        _round(_outs6(0, 0, 0, NO, NO, NO));
+        votes.finalize(m);
+        _settle();
+        assertEq(adj.answerRankOf(m), 0); // no IMD answer
+        assertEq(adj.getMarketState(m).outcome, 0); // market NO
+        _claimAll();
+        for (uint256 i; i < 3; ++i) {
+            (, uint8 r) = votes.resultOf(m, agents[i]);
+            assertEq(r, votes.C_REVERSED());
+            assertEq(_free(agents[i]), STAKE - 2 * LOCK);
+        }
+        assertEq(payouts.moneyOf(m).reward, 0);
+        // 6 seats slashed: all 6 LOCK to the three NO winners.
+        for (uint256 i = 3; i < 6; ++i) {
+            assertEq(usdg.balanceOf(agents[i]), (BOUNTY + 6 * LOCK) / 3);
+        }
+        vm.expectRevert(ISeerNet.NotRewarded.selector);
+        payouts.claimReward(m, bytes32(0));
+        payouts.claimBond(m);
+        // Agent 0 has only its bond back: it did not take back part of its slash.
+        assertEq(usdg.balanceOf(agents[0]), BOND);
+        assertEq(usdg.balanceOf(address(payouts)), _owed());
+        assertEq(_owed(), 0);
+    }
+
     /// An outside challenger (no seat) is not a self-challenge: it still gets
     /// CHALLENGER_SHARE_BPS of the reward when IMD gives the final answer.
     function test_selfChallenge_outsideChallengerKeepsShare() public {

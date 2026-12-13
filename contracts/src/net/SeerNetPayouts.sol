@@ -22,7 +22,7 @@ import {IPermit2} from "src/net/IPermit2.sol";
  *  Money of one market: `collected` (the bounty, slashed seats, a lost bond) and
  *  `paid`; `reward` and `rewardPaid` for the IMD committer and a right challenger
  *  (claimReward has the split; a challenger that revealed the answer it challenged
- *  gets no part of it). Every
+ *  gets no part of it; with no taker, the whole slash goes to `collected`). Every
  *  payout keeps paid <= collected, so each market is solvent alone. Payouts are
  *  pull claims; a failed transfer in one claim never blocks another.
  *
@@ -47,7 +47,8 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     /// @notice A right challenger's part of the reward when an IMD answer settled
     ///         the market, in basis points of 10,000. The IMD committer gets the
     ///         rest (and the rounding unit). A challenger that revealed the
-    ///         challenged answer in its round (selfChallenge) gets no part.
+    ///         challenged answer in its round (selfChallenge) gets no part, with
+    ///         or without an IMD answer.
     uint16 public constant CHALLENGER_SHARE_BPS = 5000;
     /// @notice The challenge bond is a tenth of the bounty, from BOND_MIN_LOCKS
     ///         to BOND_MAX_LOCKS times LOCK.
@@ -301,7 +302,9 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     ///            market's money for each seat;
     ///          - the attested answer that the final outcome reversed: its seats
     ///            are slashed (half to the reward, half to the market's money), a
-    ///            lost vote and a strike;
+    ///            lost vote and a strike. When nobody can take the reward (no
+    ///            IMD answer and no right challenge that is not a
+    ///            selfChallenge), all of the cut goes to the market's money;
     ///          - another valid outcome (an honest minority, C_WRONG): no pay, a
     ///            lost vote in the track record, no slash and NO strike. A strike
     ///            would push independent agents to copy the expected majority or
@@ -338,7 +341,9 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
             } else if (j.result == C_MISSED) {
                 mo.collected += cut;
             } else if (j.result == C_REVERSED || j.result == C_LEAKED) {
-                uint96 half = cut / 2;
+                // Half to the reward when someone can take it, else all of the
+                // cut to the market's money (the winners, or the creator).
+                uint96 half = _rewardTaken(market, mo, b) ? cut / 2 : 0;
                 mo.reward += half;
                 mo.collected += cut - half;
                 // An attested-majority owner that switched to F is not a winner:
@@ -412,12 +417,15 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     ///            IMD request the rest (the rounding unit too). When the
     ///            challenger (or the owner of its operator address) revealed the
     ///            challenged answer in its round (selfChallenge), the challenger
-    ///            gets nothing and the committer gets all. So a majority cannot
-    ///            challenge its own wrong answer to take back half of its slash.
-    ///            The bond rules do not change;
+    ///            gets nothing and the committer gets all. So the challenger
+    ///            wallet itself cannot take back half of its own slash. It does
+    ///            not stop a majority owner that challenges from another wallet
+    ///            (code cannot link two wallets). The bond rules do not change;
     ///          - IMD answer, no challenge or a wrong one: all to the committer;
-    ///          - no IMD answer, right challenge: all to the challenger;
-    ///          - else NotRewarded.
+    ///          - no IMD answer, right challenge that is not a selfChallenge: all
+    ///            to the challenger;
+    ///          - else NotRewarded. In that case the reward is 0: claim sends
+    ///            the whole cut to the market's money (see _rewardTaken).
     ///         The committer's part needs its `requestId` (checked here). With
     ///         another requestId, only a right challenger's part is paid (else
     ///         NotRewarded). Anyone may call it; money goes to its owners. Each
@@ -433,7 +441,8 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
         ISeerNetVotes.Book memory b = _sync(market, mo);
         address ch = b.challenger;
         // The same test as _settleBond (a timeout has no slash, so no reward).
-        bool right = ch != address(0) && b.fin != b.netOutcome;
+        // A self-challenge gets no part, with or without an IMD answer.
+        bool right = ch != address(0) && b.fin != b.netOutcome && !mo.selfChallenge;
         uint96 reward = mo.reward;
         uint96 chPart;
         address com;
@@ -443,8 +452,6 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
                 adjudicator.commitRank(market, requestId) == rank
                     && adjudicator.spent(market, requestId)
             ) com = adjudicator.committerOf(market, requestId);
-            // A self-challenge gets no part: the committer gets all.
-            if (mo.selfChallenge) right = false;
             if (right) {
                 chPart = uint96(uint256(reward) * CHALLENGER_SHARE_BPS / 10_000);
             }
@@ -483,6 +490,19 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     }
 
     // ---------------------------------------------------------------- helpers
+
+    /// @dev Someone can take the reward of a final market: an IMD answer settled
+    ///      it (its committer), or a right challenge that is not a selfChallenge.
+    ///      The same rules as claimReward. After the settle, answerRankOf does not
+    ///      change, so each claim of the market gives the same result.
+    function _rewardTaken(address market, Money storage mo, ISeerNetVotes.Book memory b)
+        internal
+        view
+        returns (bool)
+    {
+        if (adjudicator.answerRankOf(market) != 0) return true;
+        return b.challenger != address(0) && b.fin != b.netOutcome && !mo.selfChallenge;
+    }
 
     /// @dev Checks the market is final; the first time, it settles the bond.
     function _sync(address market, Money storage mo)
