@@ -2,6 +2,7 @@
 pragma solidity ^0.8.33;
 
 import {IAdjudicator} from "src/interfaces/IAdjudicator.sol";
+import {ISeerNet} from "src/net/ISeerNet.sol";
 
 /// @notice The parts of SeerNetAdjudicator that SeerNetVotes and SeerNetPayouts use.
 interface INetAdjudicator {
@@ -58,6 +59,13 @@ interface ISeerNetVotes {
     function canSit(address market, address owner) external view returns (bool);
 
     function book(address market) external view returns (Book memory);
+
+    function netMarket(address market) external view returns (ISeerNet.NetMarket memory);
+
+    function voteOf(address market, address owner)
+        external
+        view
+        returns (ISeerNet.Vote memory);
 
     /// @notice Only the payouts: judges the owner against `fin` and marks its
     ///         no-show strikes as applied.

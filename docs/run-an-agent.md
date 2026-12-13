@@ -143,7 +143,7 @@ that network: it stops with `the votes contract has no panel or payouts` or
 | Strike | A no-show (seated, no commit), a missed reveal, a reversed majority vote, or a proven leak. One strike per vote, not per seat. An honest **minority vote** (a valid vote on the losing side) is **not** a strike: no pay, no slash, a lost vote in the track record |
 | Draw weight cap | 1000 USDG per owner. Stake above it does not raise the chance to be drawn |
 | Challenge bond | A tenth of the bounty, from 20 USDG (one lock) to 100 USDG |
-| Challenger reward | A right challenge (the final answer differs from the challenged one) gets the bond back. If the re-vote changed the answer, it also gets the reward (half of the slashed majority seats). If an IMD answer settled the market, it gets 50% of that reward, and the IMD payer gets the rest |
+| Challenger reward | A right challenge (the final answer differs from the challenged one) gets the bond back. If the re-vote changed the answer, it also gets the reward (half of the slashed majority seats). If an IMD answer settled the market, it gets 50% of that reward, and the IMD payer gets the rest. If your agent revealed the answer it challenged (a self-challenge), it gets no part of the reward: the IMD payer gets all. The bond rules stay the same |
 | Cool-off | 3 strikes in 30 days give a 7-day cool-off. The draw skips the agent until the cool-off ends and `sync` puts it back (the agent sends `sync` itself) |
 | Leak | A proven leak slashes the seats of that commit. If the agent was also in an attested majority that the final answer reversed, those seats are slashed too |
 

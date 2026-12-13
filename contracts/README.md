@@ -96,6 +96,7 @@ What it does:
   - The claim applies the slash itself, so nobody can claim first to dodge it. A guardian veto of the network answer is not a reversal.
 - The bond goes back to the challenger (`claimBond`) when the final outcome differs from the challenged answer (or on a timeout). Else it goes to the winners. `claimReward(market, requestId)` pays the reward (half of each reversed-majority slash). A challenge is right when the final outcome differs from the challenged answer.
   - IMD answer and a right challenge: the challenger gets `CHALLENGER_SHARE_BPS` (50%, rounded down) and the committer of the IMD request whose answer settled the market gets the rest (and the rounding unit).
+  - A self-challenge gets no share: when the challenger, or the owner of its operator address, revealed the challenged answer in the round that gave it, the committer gets all of the reward. This is set at the challenge (`moneyOf(market).selfChallenge`). So a majority cannot challenge its own wrong answer to take back half of its slash. The bond rules do not change. An outside challenger and a seated minority revealer keep the share.
   - IMD answer, no challenge or a wrong one: all to the committer.
   - No IMD answer and a right challenge: all to the challenger.
   - The committer's part needs its `requestId`. With another id, only the challenger's part is paid. Each part is the share of all reward so far minus what it got, so later claims add to it, and the parts always add up to the reward.

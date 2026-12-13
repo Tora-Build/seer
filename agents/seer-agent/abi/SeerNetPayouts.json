@@ -502,6 +502,11 @@
             "name": "challengerPaid",
             "type": "uint96",
             "internalType": "uint96"
+          },
+          {
+            "name": "selfChallenge",
+            "type": "bool",
+            "internalType": "bool"
           }
         ]
       }

@@ -782,8 +782,9 @@ contract SeerNetChallengeTest is NetBase {
     /// A cartel that holds the quorum attests a wrong YES. A stranger commits an IMD
     /// request. The cartel challenges its own answer (which also blocks honest
     /// challengers) and then switches to NO in the re-vote. It is still slashed.
-    /// Its challenge was right, so it gets its bond and the challenger share of the
-    /// reward back, but it still loses most of its slashed seats.
+    /// Its challenge was right, so it gets its bond back. It revealed the answer it
+    /// challenged, so it gets no challenger share: the whole reward goes to the IMD
+    /// payer.
     function test_selfChallengeAndSwitch_cartelStillSlashed() public {
         _yesAnswer();
         vm.prank(STRANGER);
@@ -793,6 +794,7 @@ contract SeerNetChallengeTest is NetBase {
         usdg.approve(address(payouts), type(uint256).max);
         votes.challenge(m, EV, "");
         vm.stopPrank();
+        assertTrue(payouts.moneyOf(m).selfChallenge);
         vm.prank(CHAL);
         vm.expectRevert(ISeerNet.AlreadyChallenged.selector);
         votes.challenge(m, EV, "");
@@ -811,23 +813,107 @@ contract SeerNetChallengeTest is NetBase {
             assertEq(_free(agents[i]), STAKE - 2 * LOCK);
             assertEq(reg.strikesInWindow(agents[i]), 1);
         }
-        // Reward 3 LOCK: half to the IMD payer, half to the (cartel) challenger.
-        // Without the request id, only the challenger part is paid.
+        // Reward 3 LOCK: all to the IMD payer, nothing to the (cartel) challenger.
+        // Without the request id there is nothing to pay.
+        vm.expectRevert(ISeerNet.NotRewarded.selector);
         payouts.claimReward(m, "nope");
-        assertEq(usdg.balanceOf(agents[0]), 3 * LOCK / 2);
-        assertEq(usdg.balanceOf(STRANGER), 0);
         payouts.claimReward(m, "c-1");
-        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK / 2);
+        assertEq(usdg.balanceOf(STRANGER), 3 * LOCK);
+        assertEq(usdg.balanceOf(agents[0]), 0);
+        assertEq(payouts.moneyOf(m).challengerPaid, 0);
+        vm.expectRevert(ISeerNet.NothingToClaim.selector);
+        payouts.claimReward(m, "c-1");
         payouts.claimBond(m);
-        // Agent 0 has its bond back and 1.5 LOCK; the cartel lost 6 LOCK of stake.
-        assertEq(usdg.balanceOf(agents[0]), BOND + 3 * LOCK / 2);
+        // Agent 0 has only its bond back; the cartel lost 6 LOCK of stake.
+        assertEq(usdg.balanceOf(agents[0]), BOND);
         uint256 cartelStake;
         for (uint256 i; i < 3; ++i) cartelStake += reg.freeStake(agents[i]);
         assertEq(cartelStake, 3 * STAKE - 6 * LOCK);
-        assertLt(usdg.balanceOf(agents[0]) - BOND, 6 * LOCK);
         // No winner: the creator reclaims bounty + three half-locks.
         payouts.reclaimBounty(m);
         assertEq(usdg.balanceOf(address(payouts)), 0);
+    }
+
+    /// A seated majority agent challenges its own answer through its operator
+    /// address. IMD gives the final answer (the challenge was right). The operator
+    /// gets the bond back but no share; the IMD payer gets the whole reward. A later
+    /// operator change does not undo this.
+    function test_selfChallenge_seatedMajorityViaOperator_noShare() public {
+        address op = address(0x0FE4);
+        vm.prank(agents[1]);
+        reg.setOperator(op);
+        vm.prank(op);
+        reg.acceptOperator(agents[1]);
+        _yesAnswer();
+        _mint(op, BOND);
+        vm.startPrank(op);
+        usdg.approve(address(payouts), type(uint256).max);
+        votes.challenge(m, EV, "");
+        vm.stopPrank();
+        assertTrue(payouts.moneyOf(m).selfChallenge);
+        vm.prank(agents[1]);
+        reg.removeOperator();
+        _drawFor(_first(3));
+        _round(_outs(YES, 0, 0)); // one reveal: below MIN_RESEATS
+        votes.finalize(m);
+        _imd(STRANGER, "c-1", 0); // IMD: NO, the challenge was right
+        _settle();
+        _claimAll();
+        uint96 reward = payouts.moneyOf(m).reward;
+        assertGt(reward, 0);
+        vm.expectRevert(ISeerNet.NotRewarded.selector);
+        payouts.claimReward(m, bytes32(0));
+        payouts.claimReward(m, "c-1");
+        assertEq(usdg.balanceOf(STRANGER), reward);
+        assertEq(payouts.moneyOf(m).challengerPaid, 0);
+        payouts.claimBond(m);
+        assertEq(usdg.balanceOf(op), BOND);
+        payouts.reclaimBounty(m);
+        assertEq(usdg.balanceOf(address(payouts)), 0);
+    }
+
+    /// An outside challenger (no seat) is not a self-challenge: it still gets
+    /// CHALLENGER_SHARE_BPS of the reward when IMD gives the final answer.
+    function test_selfChallenge_outsideChallengerKeepsShare() public {
+        _rightChallengeThenImd();
+        assertFalse(payouts.moneyOf(m).selfChallenge);
+        _claimAll();
+        uint96 reward = payouts.moneyOf(m).reward;
+        payouts.claimReward(m, "c-1");
+        uint256 ch = uint256(reward) * payouts.CHALLENGER_SHARE_BPS() / 10_000;
+        assertGt(ch, 0);
+        assertEq(usdg.balanceOf(CHAL), 100e6 - BOND + ch);
+        assertEq(usdg.balanceOf(STRANGER), reward - ch);
+    }
+
+    /// A seated agent that revealed another outcome (the minority) in the answer
+    /// round and then challenges is not a self-challenge: it still gets the share.
+    function test_selfChallenge_seatedMinorityKeepsShare() public {
+        _open(BOUNTY);
+        _round(_outs5(YES, YES, YES, YES, NO)); // 8 YES seats, 2 NO seats
+        votes.finalize(m);
+        assertEq(_state(), uint8(ISeerNet.NetState.ATTESTED));
+        address minority = agents[4];
+        _mint(minority, BOND);
+        vm.startPrank(minority);
+        usdg.approve(address(payouts), type(uint256).max);
+        votes.challenge(m, EV, "");
+        vm.stopPrank();
+        assertFalse(payouts.moneyOf(m).selfChallenge);
+        _drawFor(_first(3));
+        _round(_outs(YES, 0, 0)); // one reveal: below MIN_RESEATS
+        votes.finalize(m);
+        _imd(STRANGER, "c-1", 0); // IMD: NO, the challenge was right
+        _settle();
+        _claimAll();
+        uint96 reward = payouts.moneyOf(m).reward;
+        uint256 ch = uint256(reward) * payouts.CHALLENGER_SHARE_BPS() / 10_000;
+        assertGt(ch, 0);
+        uint256 before = usdg.balanceOf(minority);
+        payouts.claimReward(m, "c-1");
+        assertEq(usdg.balanceOf(minority) - before, ch);
+        assertEq(usdg.balanceOf(STRANGER), reward - ch);
+        assertEq(payouts.moneyOf(m).challengerPaid, ch);
     }
 
     /// A majority agent that repeats the attested answer in a reversing re-vote is

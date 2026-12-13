@@ -21,7 +21,8 @@ import {IPermit2} from "src/net/IPermit2.sol";
  *
  *  Money of one market: `collected` (the bounty, slashed seats, a lost bond) and
  *  `paid`; `reward` and `rewardPaid` for the IMD committer and a right challenger
- *  (claimReward has the split). Every
+ *  (claimReward has the split; a challenger that revealed the answer it challenged
+ *  gets no part of it). Every
  *  payout keeps paid <= collected, so each market is solvent alone. Payouts are
  *  pull claims; a failed transfer in one claim never blocks another.
  *
@@ -45,7 +46,8 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     uint64 public constant CLAIM_WINDOW = 30 days;
     /// @notice A right challenger's part of the reward when an IMD answer settled
     ///         the market, in basis points of 10,000. The IMD committer gets the
-    ///         rest (and the rounding unit).
+    ///         rest (and the rounding unit). A challenger that revealed the
+    ///         challenged answer in its round (selfChallenge) gets no part.
     uint16 public constant CHALLENGER_SHARE_BPS = 5000;
     /// @notice The challenge bond is a tenth of the bounty, from BOND_MIN_LOCKS
     ///         to BOND_MAX_LOCKS times LOCK.
@@ -74,6 +76,9 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     uint8 public constant P_CLAIMED = 2; // the first claim is done
     uint8 public constant P_WINNER = 4; // its latest reveal is the final outcome
 
+    /// SeerNetVotes F_REVEALED: the latest commit is revealed.
+    uint8 internal constant F_REVEALED = 4;
+
     /// @notice EIP-3009 fields in openNet's `pay` (how = PAY_3009).
     struct Auth3009 {
         uint256 validAfter;
@@ -95,6 +100,7 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
         bool bondDone; // the bond is settled
         uint16 minusSeats; // seats in lastFin that are not winners
         uint96 challengerPaid; // the challenger's part of rewardPaid
+        bool selfChallenge; // the challenger revealed the answer it challenged
     }
 
     /// @notice One owner on one market.
@@ -227,12 +233,28 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
         returns (uint96 bond)
     {
         bond = bondOf(market);
-        _money[market].bond = bond;
+        Money storage mo = _money[market];
+        mo.bond = bond;
+        mo.selfChallenge = _backedAnswer(market, from);
         uint256 before = token.balanceOf(address(this));
         token.safeTransferFrom(from, address(this), bond);
         if (token.balanceOf(address(this)) - before != bond) {
             revert ISeerNet.BadPayment();
         }
+    }
+
+    /// @dev The challenger `ch`, or the owner of `ch` if it is an operator, revealed
+    ///      the challenged answer in the round that gave it. Read at the challenge:
+    ///      that round's reveals are final then, and a later operator change has no
+    ///      effect.
+    function _backedAnswer(address market, address ch) internal view returns (bool) {
+        try registry.resolve(ch) returns (address o) {
+            ch = o;
+        } catch {} // not an agent: it holds no seat
+        ISeerNet.NetMarket memory n = votes.netMarket(market);
+        ISeerNet.Vote memory v = votes.voteOf(market, ch);
+        return v.flags & F_REVEALED != 0 && v.round == n.ansRound
+            && v.outcome == n.netOutcome;
     }
 
     /// @inheritdoc ISeerNetPayouts
@@ -387,7 +409,12 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
     ///         challenged (as for the bond).
     ///          - IMD answer settled the market, right challenge: the challenger
     ///            gets CHALLENGER_SHARE_BPS (rounded down), the committer of that
-    ///            IMD request the rest (the rounding unit too);
+    ///            IMD request the rest (the rounding unit too). When the
+    ///            challenger (or the owner of its operator address) revealed the
+    ///            challenged answer in its round (selfChallenge), the challenger
+    ///            gets nothing and the committer gets all. So a majority cannot
+    ///            challenge its own wrong answer to take back half of its slash.
+    ///            The bond rules do not change;
     ///          - IMD answer, no challenge or a wrong one: all to the committer;
     ///          - no IMD answer, right challenge: all to the challenger;
     ///          - else NotRewarded.
@@ -416,6 +443,8 @@ contract SeerNetPayouts is ISeerNetPayouts, ReentrancyGuard {
                 adjudicator.commitRank(market, requestId) == rank
                     && adjudicator.spent(market, requestId)
             ) com = adjudicator.committerOf(market, requestId);
+            // A self-challenge gets no part: the committer gets all.
+            if (mo.selfChallenge) right = false;
             if (right) {
                 chPart = uint96(uint256(reward) * CHALLENGER_SHARE_BPS / 10_000);
             }
