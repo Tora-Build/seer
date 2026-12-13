@@ -46,6 +46,11 @@
         "name": "coolOff_",
         "type": "uint64",
         "internalType": "uint64"
+      },
+      {
+        "name": "maxWeight_",
+        "type": "uint96",
+        "internalType": "uint96"
       }
     ],
     "stateMutability": "nonpayable"
@@ -105,6 +110,19 @@
   {
     "type": "function",
     "name": "LOCK",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint96",
+        "internalType": "uint96"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "MAX_WEIGHT",
     "inputs": [],
     "outputs": [
       {
@@ -1767,6 +1785,11 @@
   {
     "type": "error",
     "name": "NotJoined",
+    "inputs": []
+  },
+  {
+    "type": "error",
+    "name": "NotPaid",
     "inputs": []
   },
   {

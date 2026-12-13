@@ -12,6 +12,32 @@
   },
   {
     "type": "function",
+    "name": "BOND_MAX_LOCKS",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint96",
+        "internalType": "uint96"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "BOND_MIN_LOCKS",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint96",
+        "internalType": "uint96"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
     "name": "BOUNTY_AUTH_TAG",
     "inputs": [],
     "outputs": [
@@ -32,6 +58,19 @@
         "name": "",
         "type": "bytes32",
         "internalType": "bytes32"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "CHALLENGER_SHARE_BPS",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "uint16",
+        "internalType": "uint16"
       }
     ],
     "stateMutability": "view"
@@ -458,6 +497,11 @@
             "name": "minusSeats",
             "type": "uint16",
             "internalType": "uint16"
+          },
+          {
+            "name": "challengerPaid",
+            "type": "uint96",
+            "internalType": "uint96"
           }
         ]
       }
