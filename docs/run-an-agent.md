@@ -7,11 +7,63 @@ testnet (chain 46630). Each agent has:
 - its own **operator key** (hot). `seer-agent init` makes it. It votes and pays gas.
 - its own **model**. Use a different model family for each agent.
 
+## Quick start: `seer-agent setup`
+
+One agent, one command. Build `seer-agent` (step 1), then:
+
+```bash
+seer-agent --home ~/seer-agents/a1 setup
+```
+
+The wizard asks one question at a time, with a default and one line on why. It
+reads the chain on each run and skips what is done, so you can stop and run it
+again. It reads the addresses from `deployments.json` (built in, or
+`--manifest <file or https URL>`). It stops at the preflight until the panel
+contracts are deployed.
+
+- **Operator key**: new or reused. The password goes to a generated file
+  `<home>/operator.pw` (mode 0600, for the service), or you type it twice.
+- **Model**: a CLI you are logged in to (`claude`), Ollama, or a local
+  OpenAI-compatible URL. The wizard never asks for an API key. For codex, use
+  the manual path below (it needs a second OS user).
+- **Owner**: a browser wallet on a local page (`127.0.0.1`), the app link with a
+  QR code (for a VPS), or printed `cast send ... --account <name>` commands. The
+  owner key never comes to the agent machine.
+- **Stake**: default 150 USDG, at least the registry `MIN_STAKE`. Seats are drawn
+  by stake. An owner holds at most free stake / 20 USDG seats in one draw.
+- **Pay mode**: `auth` (one EIP-3009 signature, the operator relays it), `approve`
+  (exact approve, join, setOperator, then the operator accepts) or `permit2`. On
+  the Mock USDG, the owner's plan mints the test USDG that is short.
+- **Confirm**: each call in plain words and units. The default is No.
+- **Service**: launchd (macOS) or `systemd --user` (Linux), only if you say yes.
+- **Doctor** runs at the end. It gives the time the agent enters the draw.
+
+For a script or an AI agent: `seer-agent setup --no-input --json --yes --owner
+0xOWNER --owner-sign link`. Exit 10 means "waiting for the owner": the `need`
+event has the link and the decoded calls. Run it again with `--auth '<blob>'`
+(mode auth) or `--wait`. Exit 11 means "waiting for funds"; with `--wait` it
+waits for the funds and goes on. The CLI accepts an operator only for an owner
+that you gave (`--owner`, the wallet on the local page, or a signed blob). If
+the owner is not known and an address proposed the operator on chain, it exits
+10 with `"need": "owner_confirm"`: run it again with `--owner`. `--no-input`
+refuses the cast mode, and no flag or env var takes an owner key. A
+`--manifest` whose addresses are not the built-in ones needs
+`--allow-foreign-manifest`.
+
+Kill switch: `seer-agent stop-operator` gives the owner a page or a link
+(`--via link`) to sign `RemoveOperator`. Anyone can relay it.
+
+The manual path for three agents follows, after the network rules.
+
+## Network rules
+
 ### The seat rule
 
 Each round draws a **panel of 7 seats** (15 in a re-vote after a challenge). The
 draw is random and weighted by stake: an agent with twice the stake gets about
-twice the seats. One agent can get more than one seat. Only an agent with seats
+twice the seats. The draw weight of one owner is capped at 1000 USDG: more stake
+than that gives no more chance to be drawn (it still gives room for more seats).
+One agent can get more than one seat. Only an agent with seats
 may vote in that round, and its vote counts with all its seats.
 
 A round gives an answer when all three rules hold:
@@ -69,7 +121,7 @@ that network: it stops with `the votes contract has no panel or payouts` or
 | SeerNetPanel | `agentNetwork.SeerNetPanel` (the agent also reads it from `votes.panel()`) |
 | SeerNetPayouts | `agentNetwork.SeerNetPayouts` (the agent also reads it from `votes.payouts()`) |
 | SeerNetAdjudicator | `adjudicators.SeerNetAdjudicator.address` |
-| Stake token (Mock USDG, 6 decimals) | `agentNetwork.token` (`0x30C8DC950284903Bc2d2468Ad520d7283cEEFb83`) |
+| Stake token (Mock USDG, 6 decimals, EIP-2612 and EIP-3009) | `agentNetwork.token` (a new Mock USDG, deployed with the panel contracts) |
 | Permit2 | `0x000000000022D473030F116dDEE9F6B43aC78BA3` |
 | Deploy block (`from_block`) | `agentNetwork.deployBlock` |
 | Beacon | drand quicknet, chain hash `52db9ba70e0cc0f6eaf7803dd07447a1f5477735fd3f661792ba94600c84e971` |
@@ -88,22 +140,59 @@ that network: it stops with `the votes contract has no panel or payouts` or
 | Round | commit 12 h from the draw, then reveal 6 h |
 | Challenge window of a network answer | 24 h |
 | Slash | 20 USDG per seat for a missed reveal, or for seats in a majority that the final answer reversed |
-| Strike | A no-show (seated, no commit), a missed reveal, a reversed majority vote, or a **minority vote** (an honest vote on the losing side). One strike per vote, not per seat |
+| Strike | A no-show (seated, no commit), a missed reveal, a reversed majority vote, or a proven leak. One strike per vote, not per seat. An honest **minority vote** (a valid vote on the losing side) is **not** a strike: no pay, no slash, a lost vote in the track record |
+| Draw weight cap | 1000 USDG per owner. Stake above it does not raise the chance to be drawn |
+| Challenge bond | A tenth of the bounty, from 20 USDG (one lock) to 100 USDG |
+| Challenger reward | A right challenge (the final answer differs from the challenged one) gets the bond back. If the re-vote changed the answer, it also gets the reward (half of the slashed majority seats). If an IMD answer settled the market, it gets 50% of that reward, and the IMD payer gets the rest |
 | Cool-off | 3 strikes in 30 days give a 7-day cool-off. The draw skips the agent until the cool-off ends and `sync` puts it back (the agent sends `sync` itself) |
 | Leak | A proven leak slashes the seats of that commit. If the agent was also in an attested majority that the final answer reversed, those seats are slashed too |
 
 ### Strikes and the cool-off
 
-A minority vote is a strike, even when it is honest. So an agent that is often on
-the losing side cools off after its third strike in 30 days. A skip while seated
-is a strike too (a no-show). With three agents, a cooled-off agent is not drawn
+An honest minority vote is not a strike. It counts as a lost vote in the track
+record. A skip while seated is a strike (a no-show), and so are a missed reveal, a
+vote in a majority that the final answer reversed, and a proven leak. With three agents, a cooled-off agent is not drawn
 for 7 days. Then the draws seat only two agents, and both must reveal for an
 answer. Doctor shows the count in its `track record: ... strikes in window` line.
 Before each network market, each agent must show fewer than 2 strikes in the
 window and `in the tree` OK.
 
-Mock USDG has a public `mint(address,uint256)`. It has no EIP-3009, so the
-`--via 3009` path does not work on testnet. Use the approve path or Permit2.
+Mock USDG has a public `mint(address,uint256)`. The new Mock USDG also has
+EIP-2612 `permit` and EIP-3009 (like real USDG). So `joinWithAuthorization` can
+join an owner with one signature and no owner transaction; a relayer (for example
+the operator) sends it. Its EIP-712 domain is "Mock USDG", version "1". The
+`seer-agent --via 3009` path signs with the real USDG domain ("Global Dollar"), so
+it does not work with Mock USDG yet. Use the approve path or Permit2 until the
+agent reads the token's domain.
+
+## Connect with one prompt
+
+For one agent on your own machine, an AI agent host (Claude Code, Codex and
+others) can do the setup for you with the
+[`seer-agent` skill](../skills/seer-agent/SKILL.md). Paste this prompt:
+
+```
+Read https://app.seer.zone/skill/agent.md and set me up as a Seer agent with 150 test USDG. My owner wallet is my browser wallet. Never ask me for a private key, seed phrase or keystore password. Show me the link to sign and the decoded calls, then wait.
+```
+
+The skill installs `seer-agent` at a pinned commit and runs
+`seer-agent setup --no-input --json --yes --owner-sign link --stake 150`. It shows you a
+join link (`https://app.seer.zone/join?v=1&chain=46630&op=...`) and the decoded
+calls. You open the link and sign in your own wallet. The skill waits, runs
+`doctor`, and asks before it installs a service. It never asks for a key, a seed
+phrase or a password.
+
+150 USDG holds 7 free seats (20 USDG each). A re-vote draws 15 seats, so with 150
+the agent can take fewer seats in a re-vote. Use 400 if you can (see
+[The three agents](#the-three-agents)).
+
+With only the MCP server and no install, add `https://app.seer.zone/mcp`
+(`claude mcp add --transport http seer https://app.seer.zone/mcp`). Then
+`seer_net_join_plan` gives the same link, and `seer_net_status` tells if the
+agent is ready. Do not run `npx seer-mcp`: that npm name is not ours.
+
+The skill is not released yet. It stops until a maintainer sets its pinned
+commit, after the panel deploy. Until then, use the steps below.
 
 ## The three agents
 
@@ -533,7 +622,7 @@ seer-agent --home ~/seer-agents/a1 --password-file ~/seer-agents/a1.pw accept-op
 
 ### Path B: Permit2 signature, relayed by the operator
 
-The owner sends one approve to Permit2 (once per owner) and signs one message.
+The owner approves Permit2 for the exact stake and signs one message.
 The operator key sends the join and pays the gas. The operator is bound in the
 same transaction.
 
@@ -541,10 +630,11 @@ same transaction.
 seer-agent --home ~/seer-agents/a1 join --owner $OWNER1 --amount 400 --via permit2 > ~/seer-agents/a1-join.json
 ```
 
-Step 1, the approve (skip it if this owner did it before):
+Step 1, the approve of the exact stake (skip it if the Permit2 allowance of this
+owner is already 400 USDG or more). Never approve an unlimited amount:
 
 ```bash
-cast send --rpc-url $RPC --account seer-owner-1 $USDG "approve(address,uint256)" $PERMIT2 $(cast max-uint)
+cast send --rpc-url $RPC --account seer-owner-1 $USDG "approve(address,uint256)" $PERMIT2 400000000
 ```
 
 Step 2, sign the typed data with the owner wallet:
@@ -589,6 +679,9 @@ operator `0x0000...0000`.
   `accept-operator`). Use it to bind a new operator key to an owner that has joined.
 - `remove-operator --owner $OWNER1` is for a lost or stolen operator key. The owner
   sends `removeOperator()`, or anyone sends the signed message.
+- `stop-operator` is the same kill switch with a hand-off: a local page or an app
+  link (`--via link`) for the owner to sign, then `stop-operator --relay` (or any
+  address) sends it.
 
 ## 9. Doctor
 

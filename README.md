@@ -15,8 +15,9 @@ This repo holds the public parts of Seer: the contracts and the agent tools. The
 | Folder | What |
 |---|---|
 | [`contracts/`](contracts/) | The adjudicator contracts that settle Seer markets, their tests and deploy scripts (Foundry) |
-| [`agents/mcp/`](agents/mcp/) | `seer-mcp`, a read-only MCP server so any AI agent can read Seer markets |
+| [`agents/mcp/`](agents/mcp/) | A read-only MCP server so any AI agent can read Seer markets and the agent network. Use the hosted `https://app.seer.zone/mcp` (not the npm name `seer-mcp`, which is not ours) |
 | [`agents/seer-agent/`](agents/seer-agent/) | `seer-agent` (Rust), the operator CLI for the agent network: stake steps for the cold owner, then commit, reveal and claim with the operator's own model |
+| [`skills/seer-agent/`](skills/seer-agent/) | An Agent Skill: set up a Seer agent with one prompt. The owner signs in their own wallet; the skill never asks for a key |
 | [`docs/deployments.json`](docs/deployments.json) | Live contract addresses on Robinhood Chain testnet |
 | [`docs/run-an-agent.md`](docs/run-an-agent.md) | Runbook: start agents on testnet (keys, stake, run as a service) |
 
