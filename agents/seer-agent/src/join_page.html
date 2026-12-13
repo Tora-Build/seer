@@ -1,0 +1,216 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>Seer agent: owner step</title>
+<style>
+  :root { --bg:#fff; --fg:#111; --mute:#555; --line:#ddd; --ok:#0a6; --bad:#b00; --card:#f7f7f7; }
+  @media (prefers-color-scheme: dark) { :root { --bg:#111; --fg:#eee; --mute:#aaa; --line:#333; --card:#1b1b1b; } }
+  body { background:var(--bg); color:var(--fg); font:15px/1.5 system-ui, sans-serif; margin:0; padding:16px; }
+  main { max-width:720px; margin:0 auto; }
+  h1 { font-size:20px; margin:0 0 4px; }
+  p.m { color:var(--mute); margin:4px 0 16px; }
+  ol { padding-left:20px; }
+  li { margin:8px 0; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; margin:12px 0; }
+  code, pre { font:13px ui-monospace, monospace; overflow-wrap:anywhere; white-space:pre-wrap; }
+  button { font:inherit; padding:8px 14px; margin:4px 8px 4px 0; border-radius:6px; border:1px solid var(--line); background:var(--bg); color:var(--fg); cursor:pointer; }
+  button.main { background:var(--fg); color:var(--bg); }
+  button:disabled { opacity:.5; cursor:default; }
+  .ok { color:var(--ok); } .bad { color:var(--bad); }
+  img.icon { width:18px; height:18px; vertical-align:middle; margin-right:6px; }
+</style>
+</head>
+<body>
+<main>
+  <h1 id="title">Seer agent: owner step</h1>
+  <p class="m">This page runs on your own computer (127.0.0.1). It never sees your key. Your wallet asks you to approve each step. The agent CLI checks the result on the chain.</p>
+
+  <div class="card" id="s1">
+    <b>1. Connect your owner wallet</b>
+    <div id="wallets"><p class="m">Looking for wallets...</p></div>
+    <div id="who"></div>
+  </div>
+
+  <div class="card" id="s2" hidden>
+    <b>2. Check what you approve</b>
+    <p class="m">Your wallet must show the same calls and amounts. If it shows something else, stop.</p>
+    <ol id="calls"></ol>
+    <div id="signwords"></div>
+    <p class="m" id="then"></p>
+    <button class="main" id="go">Open my wallet</button>
+  </div>
+
+  <div class="card" id="s3" hidden>
+    <b>3. Result</b>
+    <div id="out"></div>
+  </div>
+  <p id="err" class="bad"></p>
+</main>
+<script>
+(() => {
+  "use strict";
+  const base = location.pathname.endsWith("/") ? location.pathname : location.pathname + "/";
+  const $ = (id) => document.getElementById(id);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const fail = (e) => { $("err").textContent = (e && e.message) ? e.message : String(e); };
+  let info = null, provider = null, owner = null, plan = null;
+  const wallets = new Map();
+
+  async function post(v) {
+    await fetch(base + "result", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(v) });
+  }
+
+  function renderWallets() {
+    const w = $("wallets");
+    w.innerHTML = "";
+    if (!wallets.size) { w.innerHTML = '<p class="m">No browser wallet found. Install one, then load this page again.</p>'; return; }
+    for (const [id, d] of wallets) {
+      const b = document.createElement("button");
+      const icon = d.info && d.info.icon && /^data:image\//.test(d.info.icon) ? '<img class="icon" alt="" src="' + esc(d.info.icon) + '">' : "";
+      b.innerHTML = icon + esc((d.info && d.info.name) || "Browser wallet");
+      b.onclick = () => connect(d.provider).catch(fail);
+      w.appendChild(b);
+    }
+  }
+
+  window.addEventListener("eip6963:announceProvider", (e) => {
+    const d = e.detail;
+    if (d && d.provider && d.info) { wallets.set(d.info.uuid || d.info.rdns || d.info.name, d); renderWallets(); }
+  });
+
+  async function connect(p) {
+    $("err").textContent = "";
+    provider = p;
+    const accts = await p.request({ method: "eth_requestAccounts" });
+    owner = accts && accts[0];
+    if (!owner) throw new Error("The wallet gave no account.");
+    const want = "0x" + Number(info.chainId).toString(16);
+    let cid = await p.request({ method: "eth_chainId" });
+    if (parseInt(cid, 16) !== Number(info.chainId)) {
+      try { await p.request({ method: "wallet_switchEthereumChain", params: [{ chainId: want }] }); } catch (e) { /* checked below */ }
+      cid = await p.request({ method: "eth_chainId" });
+    }
+    if (parseInt(cid, 16) !== Number(info.chainId)) throw new Error("Wrong network. Switch the wallet to chain " + info.chainId + " (" + (info.chainName || "") + ") and connect again.");
+    if (info.owner && info.owner.toLowerCase() !== owner.toLowerCase()) throw new Error("This account is " + owner + ". The owner for this agent is " + info.owner + ". Pick that account.");
+    $("who").innerHTML = '<p class="ok">Connected: <code>' + esc(owner) + "</code> on chain " + esc(info.chainId) + "</p>";
+    const r = await fetch(base + "plan?owner=" + owner);
+    plan = await r.json();
+    if (!r.ok) throw new Error(plan.error || "The agent CLI refused this account.");
+    showPlan();
+  }
+
+  function showPlan() {
+    const ol = $("calls");
+    ol.innerHTML = "";
+    for (const c of plan.calls) {
+      const li = document.createElement("li");
+      li.innerHTML = esc(c.words) + '<br><code>' + esc(c.function) + " on " + esc(c.to) + "</code>";
+      ol.appendChild(li);
+    }
+    if (plan.sign) {
+      $("signwords").innerHTML = '<p>' + (plan.calls.length ? "Then one signature (no gas): " : "One signature (no gas): ") + esc(plan.sign.words) + "</p>";
+    } else { $("signwords").innerHTML = ""; }
+    if (!plan.calls.length && !plan.sign) { $("signwords").innerHTML = "<p>Nothing to do. The agent is set up.</p>"; $("go").hidden = true; }
+    $("then").textContent = plan.then || "";
+    $("s2").hidden = false;
+  }
+
+  async function receipt(h) {
+    for (let i = 0; i < 300; i++) {
+      const r = await provider.request({ method: "eth_getTransactionReceipt", params: [h] });
+      if (r) { if (r.status !== "0x1") throw new Error("Transaction failed: " + h); return r; }
+      await sleep(2000);
+    }
+    throw new Error("No receipt yet for " + h + ". The agent CLI keeps checking the chain.");
+  }
+
+  async function sendCalls(calls) {
+    const chain = "0x" + Number(info.chainId).toString(16);
+    if (calls.length > 1) {
+      let atomic = false;
+      try {
+        const caps = await provider.request({ method: "wallet_getCapabilities", params: [owner, [chain]] });
+        const c = caps && (caps[chain] || caps[String(info.chainId)]);
+        atomic = !!(c && c.atomic && (c.atomic.status === "supported" || c.atomic.status === "ready"));
+      } catch (e) { atomic = false; }
+      if (atomic) {
+        const r = await provider.request({ method: "wallet_sendCalls", params: [{ version: "2.0.0", chainId: chain, from: owner, atomicRequired: true,
+          calls: calls.map((c) => ({ to: c.to, value: c.value, data: c.data })) }] });
+        const id = (r && r.id) || r;
+        out("Sent as one batch: <code>" + esc(id) + "</code>. Waiting...");
+        for (let i = 0; i < 300; i++) {
+          const s = await provider.request({ method: "wallet_getCallsStatus", params: [id] });
+          const st = s && s.status;
+          if (st === 200 || st === "CONFIRMED") return { batch: id, txs: (s.receipts || []).map((x) => x.transactionHash) };
+          if (typeof st === "number" && st >= 400) throw new Error("The batch failed (status " + st + ").");
+          await sleep(2000);
+        }
+        return { batch: id, txs: [] };
+      }
+    }
+    const txs = [];
+    for (const c of calls) {
+      out("Confirm in your wallet: " + esc(c.words));
+      const h = await provider.request({ method: "eth_sendTransaction", params: [{ from: owner, to: c.to, value: c.value, data: c.data }] });
+      txs.push(h);
+      out("Sent <code>" + esc(h) + "</code>. Waiting for the receipt...");
+      await receipt(h);
+    }
+    return { txs };
+  }
+
+  function out(html) { $("s3").hidden = false; $("out").innerHTML = "<p>" + html + "</p>"; }
+
+  function blobOf(sig) {
+    const b = Object.assign({}, plan.blobBase || {});
+    if (plan.mode === "auth") {
+      const h = sig.slice(2);
+      let v = parseInt(h.slice(128, 130), 16);
+      if (v < 27) v += 27;
+      b.auth = { validAfter: "0", validBefore: String(plan.expires), salt: plan.salt, v: v, r: "0x" + h.slice(0, 64), s: "0x" + h.slice(64, 128) };
+    } else if (plan.mode === "permit2") {
+      b.permit2 = { nonce: plan.nonce, deadline: String(plan.expires), signature: sig };
+    } else if (plan.mode === "stop") {
+      return { owner: owner, deadline: String(plan.expires), signature: sig };
+    }
+    return b;
+  }
+
+  $("go").onclick = async () => {
+    $("err").textContent = "";
+    $("go").disabled = true;
+    try {
+      let res = { kind: "txs", owner: owner, txs: [] };
+      if (plan.calls.length) res = Object.assign(res, await sendCalls(plan.calls));
+      if (plan.sign) {
+        out("Sign the message in your wallet.");
+        const sig = await provider.request({ method: "eth_signTypedData_v4", params: [owner, JSON.stringify(plan.sign.typedData)] });
+        const blob = blobOf(sig);
+        res = { kind: "signed", owner: owner, txs: res.txs, blob: blob };
+        const cmd = plan.mode === "stop"
+          ? "seer-agent stop-operator --relay --owner " + owner + " --deadline " + blob.deadline + " --sig " + sig
+          : "seer-agent setup --auth '" + JSON.stringify(blob) + "'";
+        out('Signed. The agent CLI got it and relays it now. If the CLI is closed, run this on the agent machine:<pre>' + esc(cmd) + "</pre>");
+      } else {
+        out("Done. The agent CLI checks the chain now. You can close this page.");
+      }
+      await post(res);
+    } catch (e) { fail(e); $("go").disabled = false; }
+  };
+
+  (async () => {
+    info = await (await fetch(base + "info")).json();
+    if (info.title) $("title").textContent = info.title;
+    window.dispatchEvent(new Event("eip6963:requestProvider"));
+    await sleep(600);
+    if (!wallets.size && window.ethereum) wallets.set("injected", { info: { name: "Browser wallet" }, provider: window.ethereum });
+    renderWallets();
+  })().catch(fail);
+})();
+</script>
+</body>
+</html>

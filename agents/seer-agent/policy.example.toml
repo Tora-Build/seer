@@ -18,6 +18,8 @@ allow = [
     "sync",
     "acceptOperator", "joinWithAuthorization", "joinWithPermit2",
     "topUpWithAuthorization", "topUpWithPermit2", "setOperatorBySig",
+    # The owner's kill switch (seer-agent stop-operator --relay).
+    "removeOperatorBySig",
   ] },
 ]
 # Gas limit of one transaction. In a forge test with 306 agents, a draw took about

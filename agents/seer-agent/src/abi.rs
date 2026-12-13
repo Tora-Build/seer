@@ -46,6 +46,13 @@ sol! {
         function balanceOf(address owner) external view returns (uint256);
         function allowance(address owner, address spender) external view returns (uint256);
         function approve(address spender, uint256 amount) external returns (bool);
+        function DOMAIN_SEPARATOR() external view returns (bytes32);
+    }
+
+    /// The public mint of the testnet Mock USDG (test token only).
+    #[sol(rpc)]
+    interface IMintable {
+        function mint(address to, uint256 amount) external;
     }
 
     #[sol(rpc)]
@@ -57,5 +64,6 @@ sol! {
     #[sol(rpc)]
     interface IIdentityRegistry {
         function setMetadata(uint256 agentId, string metadataKey, bytes metadataValue) external;
+        function register(string agentURI) external returns (uint256 agentId);
     }
 }

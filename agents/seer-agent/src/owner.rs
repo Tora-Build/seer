@@ -143,11 +143,11 @@ pub fn join_plan(cfg: &Config, s: &Stake, via: Via) -> Result<Value> {
                     cfg.token,
                     IERC20::approveCall {
                         spender: hashes::PERMIT2,
-                        amount: U256::MAX,
+                        amount: U256::from(s.amount),
                     }
                     .abi_encode(),
                     "approve",
-                    "token: approve Permit2 once (skip if done)",
+                    "token: let Permit2 take exactly this amount (skip if its allowance is enough)",
                 ),
                 sign(
                     "Permit2 PermitWitnessTransferFrom with SeerStake witness",

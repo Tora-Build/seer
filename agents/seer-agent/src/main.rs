@@ -14,6 +14,10 @@ use seer_agent::runner::Runner;
 use seer_agent::util::{day, now, parse_units6, write_atomic};
 use seer_agent::{evidence, keystore, registration};
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Doctor lines as NDJSON events (setup --json).
+static JSON_LINES: AtomicBool = AtomicBool::new(false);
 
 #[derive(Parser)]
 #[command(
@@ -34,6 +38,34 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// Set up an agent step by step: key, config, model, owner hand-off, service.
+    /// It can run again at any time; it skips the steps that are done on chain.
+    /// Exit codes: 0 done, 10 waiting for the owner, 11 waiting for funds,
+    /// 2 cancelled, 1 error.
+    Setup(Box<seer_agent::setup::SetupArgs>),
+    /// Kill switch: the owner signs RemoveOperator (on a local page or the app
+    /// link); anyone can relay it. With --relay, send a signed one.
+    StopOperator {
+        /// Owner address (default: the owner of this operator on chain).
+        #[arg(long)]
+        owner: Option<Address>,
+        /// page (local browser page), link (app link and QR) or json (typed data).
+        #[arg(long, default_value = "page")]
+        via: String,
+        /// Seconds the signature stays valid.
+        #[arg(long, default_value_t = 3600)]
+        valid_secs: u64,
+        /// Send a signed RemoveOperator with the operator key.
+        #[arg(long)]
+        relay: bool,
+        #[arg(long)]
+        deadline: Option<u64>,
+        #[arg(long)]
+        sig: Option<String>,
+        /// Base URL of the app.
+        #[arg(long, default_value = seer_agent::handoff::APP_URL)]
+        app_url: String,
+    },
     /// Make the operator key, config.toml, policy.toml and the ERC-8004 registration file.
     Init {
         /// Distinct machine name for the registration file (not a bare "Seer").
@@ -202,6 +234,34 @@ async fn main() -> Result<()> {
     let pw = cli.password_file.as_deref();
 
     match cli.cmd {
+        Cmd::Setup(a) => {
+            let code = setup(&home, pw, *a).await;
+            std::process::exit(code);
+        }
+        Cmd::StopOperator {
+            owner,
+            via,
+            valid_secs,
+            relay,
+            deadline,
+            sig,
+            app_url,
+        } => {
+            stop_operator(
+                &home,
+                pw,
+                StopArgs {
+                    owner,
+                    via,
+                    valid_secs,
+                    relay,
+                    deadline,
+                    sig,
+                    app_url,
+                },
+            )
+            .await?
+        }
         Cmd::Init { name, web } => {
             let n = name.trim();
             if n.is_empty() || n.eq_ignore_ascii_case("seer") {
@@ -525,12 +585,27 @@ async fn agent(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<A
 }
 
 fn line(ok: bool, what: &str, detail: String) -> bool {
-    println!("{:5} {what}: {detail}", if ok { "OK" } else { "FAIL" });
+    if JSON_LINES.load(Ordering::Relaxed) {
+        let st = if ok { "ok" } else { "fail" };
+        println!(
+            "{}",
+            serde_json::json!({ "event": "doctor", "status": st, "what": what, "detail": detail })
+        );
+    } else {
+        println!("{:5} {what}: {detail}", if ok { "OK" } else { "FAIL" });
+    }
     ok
 }
 
 fn warn(what: &str, detail: String) {
-    println!("{:5} {what}: {detail}", "WARN");
+    if JSON_LINES.load(Ordering::Relaxed) {
+        println!(
+            "{}",
+            serde_json::json!({ "event": "doctor", "status": "warn", "what": what, "detail": detail })
+        );
+    } else {
+        println!("{:5} {what}: {detail}", "WARN");
+    }
 }
 
 /// Prints the draw state and the seats of each round of a market.
@@ -776,6 +851,10 @@ async fn doctor(home: &std::path::Path, pw: Option<&std::path::Path>) -> Result<
                             None => {
                                 line(true, "in the tree", "yes: the draw can pick you".into());
                             }
+                            // A new agent waits for seniority: expected, not a fault.
+                            Some(why) if why.starts_with("too new") => {
+                                warn("in the tree", format!("not yet: {why}"))
+                            }
                             Some(why) => all &= line(false, "in the tree", format!("no: {why}")),
                         };
                         if a.joined_at != 0 {
@@ -910,6 +989,266 @@ async fn simulate(home: &std::path::Path, market: Option<Address>) -> Result<()>
                 why.join("; ")
             );
         }
+    }
+    Ok(())
+}
+
+/// `seer-agent setup`. Returns the process exit code.
+async fn setup(
+    home: &std::path::Path,
+    pw: Option<&std::path::Path>,
+    a: seer_agent::setup::SetupArgs,
+) -> i32 {
+    use seer_agent::setup::{Exit, NoInput, Out, RpcWorld, State, Term, Wizard};
+    use std::io::IsTerminal;
+    let out = Out::new(a.json);
+    let r: Result<Exit> = async {
+        if !a.no_input && !std::io::stdin().is_terminal() {
+            bail!(
+                "no terminal: use --no-input (and --json) to run setup from a script or an AI agent"
+            );
+        }
+        // A re-run reads the manifest the home was set up with (the preflight
+        // checks that its addresses did not change).
+        let saved = State::load(home)?
+            .manifest
+            .filter(|m| m != seer_agent::manifest::BUILTIN_SRC);
+        let (net, src) =
+            seer_agent::manifest::load(a.manifest.as_deref().or(saved.as_deref())).await?;
+        let world = RpcWorld::new(
+            &a.rpc_url,
+            net.clone(),
+            home.to_path_buf(),
+            pw.map(|p| p.to_path_buf()),
+            !a.no_input,
+        )
+        .await?;
+        let st = State::load(home)?;
+        if a.no_input {
+            let mut w = Wizard {
+                w: world,
+                ask: NoInput { yes: a.yes },
+                out: out.clone(),
+                args: &a,
+                home: home.to_path_buf(),
+                net,
+                manifest_src: src,
+                st,
+                password_file: pw.map(|p| p.to_path_buf()),
+            };
+            w.run().await
+        } else {
+            let mut w = Wizard {
+                w: world,
+                ask: Term,
+                out: out.clone(),
+                args: &a,
+                home: home.to_path_buf(),
+                net,
+                manifest_src: src,
+                st,
+                password_file: pw.map(|p| p.to_path_buf()),
+            };
+            w.run().await
+        }
+    }
+    .await;
+    match r {
+        Ok(Exit::Done) => {
+            // S14: doctor.
+            out.step("doctor", "run", "checking the agent");
+            JSON_LINES.store(a.json, Ordering::Relaxed);
+            let pwf = pw
+                .map(|p| p.to_path_buf())
+                .or_else(|| State::load(home).ok().and_then(|s| s.password_file));
+            match doctor(home, pwf.as_deref()).await {
+                Ok(()) => {
+                    out.step("doctor", "ok", "all checks passed");
+                    0
+                }
+                Err(e) => {
+                    out.emit(serde_json::json!({ "event": "error", "message": format!("{e:#}") }));
+                    if !a.json {
+                        eprintln!("error: {e:#}");
+                    }
+                    Exit::Error as i32
+                }
+            }
+        }
+        Ok(e) => e as i32,
+        Err(e) => {
+            out.emit(serde_json::json!({ "event": "error", "message": format!("{e:#}") }));
+            if !a.json {
+                eprintln!("error: {e:#}");
+            }
+            Exit::Error as i32
+        }
+    }
+}
+
+struct StopArgs {
+    owner: Option<Address>,
+    via: String,
+    valid_secs: u64,
+    relay: bool,
+    deadline: Option<u64>,
+    sig: Option<String>,
+    app_url: String,
+}
+
+/// The kill switch: the owner signs RemoveOperator; anyone can relay it.
+async fn stop_operator(
+    home: &std::path::Path,
+    pw: Option<&std::path::Path>,
+    a: StopArgs,
+) -> Result<()> {
+    use seer_agent::handoff::{self, JoinLink, Mode, Names};
+    let cfg = Config::load(home)?;
+    let op = operator_address(home)?;
+    if a.relay {
+        let (Some(o), Some(d), Some(sig)) = (a.owner, a.deadline, a.sig.as_deref()) else {
+            bail!("--relay needs --owner, --deadline and --sig");
+        };
+        let policy = Policy::load(home)?;
+        let chain = Chain::connect(&cfg, Some(load_signer(home, &cfg, pw)?)).await?;
+        chain.check_chain_id().await?;
+        let call = seer_agent::abi::SeerAgentRegistry::removeOperatorBySigCall {
+            owner: o,
+            deadline: U256::from(d),
+            sig: hex::decode(sig.trim_start_matches("0x"))?.into(),
+        };
+        let tx = chain
+            .send(&policy, &mut Default::default(), cfg.registry, call)
+            .await
+            .context(
+                "relay with the operator key failed (policy needs registry removeOperatorBySig); anyone can send the cast command instead",
+            )?;
+        println!("operator removed in {tx}");
+        return Ok(());
+    }
+    let chain = Chain::connect(&cfg, None).await?;
+    chain.check_chain_id().await?;
+    let owner = match a.owner.or(cfg.owner) {
+        Some(o) => o,
+        None => {
+            let o = chain.owner_of(op).await?;
+            anyhow::ensure!(
+                o != Address::ZERO,
+                "this operator has no owner on chain; give --owner"
+            );
+            o
+        }
+    };
+    let names = Names {
+        chain_id: cfg.chain_id,
+        registry: cfg.registry,
+        token: cfg.token,
+        permit2: seer_agent::hashes::PERMIT2,
+        operator: op,
+        identity: None,
+        // Plain words name "the Seer agent registry" only for the built-in addresses.
+        foreign: seer_agent::manifest::parse(seer_agent::manifest::EMBEDDED)
+            .map(|b| b.registry != cfg.registry || b.token != cfg.token)
+            .unwrap_or(true),
+    };
+    let t = chain.chain_time().await?;
+    let deadline = t + a.valid_secs;
+    let nonce = chain.registry().nonces(owner).call().await?;
+    let plan = handoff::stop_plan(&names, owner, nonce, deadline)?;
+    let link = JoinLink {
+        chain_id: cfg.chain_id,
+        op,
+        amount: 0,
+        agent_id: U256::ZERO,
+        mode: Mode::Stop,
+        owner: Some(owner),
+    }
+    .url(&a.app_url);
+    let relay_cmd = format!(
+        "cast send --rpc-url {} --account <any account with gas> {} 'removeOperatorBySig(address,uint256,bytes)' {owner} {deadline} <signature>",
+        cfg.rpc_url, cfg.registry
+    );
+    match a.via.as_str() {
+        "json" => print(
+            &serde_json::json!({ "action": "stop-operator", "owner": owner,
+            "operator": op, "link": link, "plan": handoff::plan_json(&plan, cfg.chain_id),
+            "relay": relay_cmd,
+            "or": format!("the owner sends removeOperator() to {}", cfg.registry) }),
+        ),
+        "link" => {
+            println!("Owner: open this link and sign. It removes operator {op}.");
+            println!("  {link}");
+            if let Ok(q) = handoff::qr(&link) {
+                println!("{q}");
+            }
+            println!("Then anyone relays the signature:\n  {relay_cmd}");
+            println!(
+                "  or: seer-agent stop-operator --relay --owner {owner} --deadline {deadline} --sig <signature>"
+            );
+        }
+        "page" => {
+            let info = serde_json::json!({ "title": "Seer agent: remove the operator",
+                "chainId": cfg.chain_id, "mode": "stop", "owner": owner.to_string() });
+            let v = handoff::plan_json(&plan, cfg.chain_id);
+            let planfn: handoff::PlanFn = std::sync::Arc::new(move |o: Address| {
+                let v = v.clone();
+                Box::pin(async move {
+                    anyhow::ensure!(o == owner, "connect the owner {owner}, not {o}");
+                    Ok(v)
+                })
+            });
+            let mut sv = handoff::serve(info, planfn).await?;
+            println!(
+                "Owner: open this page in the browser with the owner wallet:\n  {}",
+                sv.url
+            );
+            println!("(Or the app link: {link})");
+            let _ = std::process::Command::new(if cfg!(target_os = "macos") {
+                "open"
+            } else {
+                "xdg-open"
+            })
+            .arg(&sv.url)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn();
+            loop {
+                let Some(v) = sv.results.recv().await else {
+                    break;
+                };
+                if v["kind"] != "signed" {
+                    continue;
+                }
+                let sig = v["blob"]["signature"]
+                    .as_str()
+                    .unwrap_or_default()
+                    .to_string();
+                println!(
+                    "Signed. Anyone can relay it:\n  {}",
+                    relay_cmd.replace("<signature>", &sig)
+                );
+                let r = async {
+                    let policy = Policy::load(home)?;
+                    let c = Chain::connect(&cfg, Some(load_signer(home, &cfg, pw)?)).await?;
+                    let call = seer_agent::abi::SeerAgentRegistry::removeOperatorBySigCall {
+                        owner,
+                        deadline: U256::from(deadline),
+                        sig: hex::decode(sig.trim_start_matches("0x"))?.into(),
+                    };
+                    c.send(&policy, &mut Default::default(), cfg.registry, call)
+                        .await
+                }
+                .await;
+                match r {
+                    Ok(tx) => println!("operator removed in {tx}"),
+                    Err(e) => println!(
+                        "the operator key did not relay it ({e:#}); use the cast command above"
+                    ),
+                }
+                break;
+            }
+        }
+        v => bail!("--via {v}: use page, link or json"),
     }
     Ok(())
 }

@@ -15,6 +15,61 @@ draw the panel; this agent does it when a draw is due.
   local Ollama, or any OpenAI-compatible URL. Seer never gives or uses a key.
 - One process per agent home: `run` and `claim` take a lock on `<home>/.lock`.
 
+## Quick start: `seer-agent setup`
+
+```bash
+seer-agent setup
+```
+
+The wizard asks one question at a time. Each question has a default and one line
+on why. It reads the chain on each run and skips the steps that are done, so you
+can stop and run it again at any time. It keeps its choices in
+`<home>/setup.state.json` (mode 0600, no secrets).
+
+Steps: preflight (chain 46630, code at each address, panel and payouts deployed,
+drand relay, clock), home and name, operator key (new or reuse; a generated
+password file or a typed password), network config (addresses and `from_block`
+from the deployments manifest), model runner (a local CLI, Ollama or a local
+OpenAI-compatible URL; never an API key), policy, owner, stake (default 150 USDG,
+at least the registry `MIN_STAKE`), funding, confirm (each call in plain words;
+the default is No), owner hand-off, accept operator, optional ERC-8004 identity,
+optional service (launchd or `systemd --user`), and doctor.
+
+The owner signs in its own wallet. The wizard never takes an owner key:
+
+| `--owner-sign` | What the owner does |
+|---|---|
+| `page` | A local page on `127.0.0.1` (random port, random token in the path, Host check) finds the browser wallet (EIP-6963), checks the chain id and sends the calls. |
+| `link` | Opens the app link (also as a terminal QR code) on any device. |
+| `cast` | Runs the printed `cast send ... --account <name>` commands. The wizard never runs cast with the owner key and never reads its password. |
+
+`--mode` sets how the stake is paid: `auth` (one EIP-3009 signature, no owner
+transaction; the operator relays `joinWithAuthorization`), `approve` (exact
+approve, join, setOperator; then the operator accepts) or `permit2` (exact approve
+to Permit2 if needed, then one signature). Every approval is for the exact stake.
+The CLI checks the result on chain itself; it never trusts the page or the link.
+
+For scripts and AI agents:
+
+```bash
+seer-agent setup --no-input --json --yes --owner 0xOWNER --owner-sign link --stake 150
+# exit 10: show the "url" of the "need" event to the human, then:
+seer-agent setup --no-input --json --yes --auth '<blob the page shows>'   # mode auth
+seer-agent setup --no-input --json --yes --wait                      # or poll the chain
+```
+
+Exit codes: 0 done, 10 waiting for the owner (the event has the URL and the
+decoded calls), 11 waiting for funds, 2 cancelled, 1 error. `--yes` takes the
+default only for steps that move no money. `--no-input` refuses the cast mode.
+`--manifest <file or https URL>` reads another deployments manifest.
+
+Kill switch: `seer-agent stop-operator` gives the owner a page (or `--via link`)
+to sign `RemoveOperator`. Anyone can relay the signature
+(`seer-agent stop-operator --relay ...` or the printed `cast send`). Any later
+owner signature on the registry uses the same nonce, so sign a new one after it.
+
+The manual path follows.
+
 ## Build
 
 ```bash
@@ -211,6 +266,6 @@ formulas against the deployed contract code.
 
 ## Not in v0
 
-- `watch` (challenge wrong network answers), `service install`, `update`.
+- `watch` (challenge wrong network answers), `update`.
 - x402 data sales.
 - Release builds (cargo-dist) and a Docker image.

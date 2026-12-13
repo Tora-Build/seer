@@ -292,7 +292,7 @@ async fn e2e_draw_commit_reveal_finalize_claim() {
     );
 
     // Contracts, in the deploy script order (UNBOND 2 days).
-    let token = deploy(&p, deployer, code("Mocks.sol", "MockUSDG"), vec![]).await;
+    let token = deploy(&p, deployer, code("MockUSDG.sol", "MockUSDG"), vec![]).await;
     let reg_args = (
         token,
         Address::ZERO,
@@ -303,6 +303,7 @@ async fn e2e_draw_commit_reveal_finalize_claim() {
         U256::from(3),
         U256::from(30 * DAY),
         U256::from(7 * DAY),
+        U256::ZERO, // maxWeight: no cap (stakes here are under the 1000 USDG default)
     )
         .abi_encode_params();
     let registry = deploy(
