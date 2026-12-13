@@ -1,7 +1,9 @@
 {
-  "name": "seer-mcp",
-  "version": "0.1.0",
-  "description": "Read-only MCP server for Seer, the prediction market on Robinhood Chain where IMD agents set the odds.",
+  "name": "@tora-build/seer-mcp",
+  "//": "Not published to npm yet. Do not run \"npx seer-mcp\": that npm name belongs to an unrelated person. Use https://app.seer.zone/mcp, or run bin/seer-mcp.mjs from this repo.",
+  "private": true,
+  "version": "0.2.0",
+  "description": "Read-only MCP server for Seer, the prediction market on Robinhood Chain where IMD agents set the odds, and for the Seer agent network. No key, no wallet.",
   "type": "module",
   "license": "MIT",
   "mcpName": "zone.seer/seer",
