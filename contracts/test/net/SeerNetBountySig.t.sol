@@ -5,7 +5,7 @@ import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {NetBase, NetMockMarket} from "test/net/NetBase.sol";
 import {Mock3009USDG, MockPermit2, Mock1271Wallet} from "test/net/Mocks.sol";
 import {ISeerNet} from "src/net/ISeerNet.sol";
-import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
+import {SeerNetPayouts} from "src/net/SeerNetPayouts.sol";
 
 /// @notice The two signed bounty paths of openNet: EIP-3009 receiveWithAuthorization
 ///         (real USDG shape) and Permit2 permitWitnessTransferFrom (any ERC-20,
@@ -42,23 +42,23 @@ contract SeerNetBountySigTest is NetBase {
         view
         returns (bytes memory)
     {
-        bytes32 nonce = votes.bountyNonce(m, spec, ra, amount, salt);
+        bytes32 nonce = payouts.bountyNonce(m, spec, ra, amount, salt);
         Mock3009USDG t = Mock3009USDG(address(usdg));
         bytes32 digest = keccak256(abi.encodePacked(
             "\x19\x01",
             t.DOMAIN_SEPARATOR(),
-            keccak256(abi.encode(t.RECEIVE_WITH_AUTHORIZATION_TYPEHASH(), signer, address(votes), uint256(amount), uint256(0), block.timestamp + 1 hours, nonce))
+            keccak256(abi.encode(t.RECEIVE_WITH_AUTHORIZATION_TYPEHASH(), signer, address(payouts), uint256(amount), uint256(0), block.timestamp + 1 hours, nonce))
         ));
         (uint8 v, bytes32 r, bytes32 s) = vm.sign(CPK, digest);
-        return abi.encode(SeerNetVotes.Auth3009(0, block.timestamp + 1 hours, salt, v, r, s));
+        return abi.encode(SeerNetPayouts.Auth3009(0, block.timestamp + 1 hours, salt, v, r, s));
     }
 
     function test_3009_relayerOpens() public {
         bytes memory pay = _auth(BOUNTY, SPEC, 0, "s1");
         vm.prank(relayer);
         votes.openNet(m, _cfg(0, BOUNTY), 1, pay);
-        assertEq(usdg.balanceOf(address(votes)), BOUNTY);
-        assertEq(votes.netMarket(m).collected, BOUNTY);
+        assertEq(usdg.balanceOf(address(payouts)), BOUNTY);
+        assertEq(payouts.moneyOf(m).collected, BOUNTY);
         assertEq(votes.netMarket(m).creator, signer);
     }
 
@@ -108,7 +108,7 @@ contract SeerNetBountySigTest is NetBase {
         bytes32 dataHash = keccak256(abi.encode(
             keccak256(abi.encodePacked(p2.STUB(), wt)),
             keccak256(abi.encode(p2.TOKEN_PERMISSIONS_TYPEHASH(), address(usdg), uint256(amount))),
-            address(votes),
+            address(payouts),
             nonce,
             block.timestamp + 1 hours,
             witness
@@ -121,17 +121,17 @@ contract SeerNetBountySigTest is NetBase {
     function test_permit2_relayerOpens() public {
         vm.prank(signer);
         usdg.approve(PERMIT2, type(uint256).max);
-        bytes memory sig = _permitSig(CPK, signer, BOUNTY, 7, votes.bountyWitness(m, SPEC, 0));
+        bytes memory sig = _permitSig(CPK, signer, BOUNTY, 7, payouts.bountyWitness(m, SPEC, 0));
         vm.prank(relayer);
         votes.openNet(m, _cfg(0, BOUNTY), 2, abi.encode(uint256(7), block.timestamp + 1 hours, sig));
-        assertEq(usdg.balanceOf(address(votes)), BOUNTY);
+        assertEq(usdg.balanceOf(address(payouts)), BOUNTY);
     }
 
     /// The witness binds the market, spec and resolveAfter.
     function test_permit2_bindsWitness() public {
         vm.prank(signer);
         usdg.approve(PERMIT2, type(uint256).max);
-        bytes memory sig = _permitSig(CPK, signer, BOUNTY, 7, votes.bountyWitness(m, SPEC, 0));
+        bytes memory sig = _permitSig(CPK, signer, BOUNTY, 7, payouts.bountyWitness(m, SPEC, 0));
         ISeerNet.NetConfig memory c = _cfg(0, BOUNTY);
         c.resolutionSpecHash = keccak256("other");
         vm.prank(relayer);
@@ -146,9 +146,9 @@ contract SeerNetBountySigTest is NetBase {
         _mint(address(w), BOUNTY);
         vm.prank(signer);
         w.exec(address(usdg), abi.encodeCall(IERC20.approve, (PERMIT2, type(uint256).max)));
-        bytes memory sig = _permitSig(CPK, address(w), BOUNTY, 1, votes.bountyWitness(mk, SPEC, 0));
+        bytes memory sig = _permitSig(CPK, address(w), BOUNTY, 1, payouts.bountyWitness(mk, SPEC, 0));
         vm.prank(relayer);
         votes.openNet(mk, _cfg(0, BOUNTY), 2, abi.encode(uint256(1), block.timestamp + 1 hours, sig));
-        assertEq(votes.netMarket(mk).collected, BOUNTY);
+        assertEq(payouts.moneyOf(mk).collected, BOUNTY);
     }
 }

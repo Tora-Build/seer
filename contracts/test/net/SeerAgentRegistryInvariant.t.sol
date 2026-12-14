@@ -5,7 +5,7 @@ import {Test, console} from "forge-std/Test.sol";
 import {StdInvariant} from "forge-std/StdInvariant.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SeerAgentRegistry} from "src/net/SeerAgentRegistry.sol";
-import {MockUSDG} from "test/net/Mocks.sol";
+import {MockUSDG, MockPanel} from "test/net/Mocks.sol";
 
 /// @notice Drives the registry with random owner and slasher calls. A call that the
 ///         registry rejects is skipped (try/catch), so every run goes on.
@@ -120,9 +120,10 @@ contract RegistryHandler is Test {
         } catch {}
     }
 
-    function lock(uint256 s, uint256 who) external {
+    function lock(uint256 s, uint256 who, uint96 amt) external {
+        amt = uint96(bound(amt, 0, 60e6));
         vm.prank(_s(s));
-        try reg.lock(_o(who)) {
+        try reg.lock(_o(who), amt) {
             ++ok["lock"];
         } catch {}
     }
@@ -165,6 +166,12 @@ contract RegistryHandler is Test {
         } catch {}
     }
 
+    function sync(uint256 who) external {
+        try reg.sync(_o(who)) {
+            ++ok["sync"];
+        } catch {}
+    }
+
     function warp(uint256 dt) external {
         vm.warp(block.timestamp + bound(dt, 1, 20 days));
     }
@@ -179,6 +186,7 @@ contract RegistryHandler is Test {
 /// forge-config: default.invariant.depth = 100
 contract SeerAgentRegistryInvariant is StdInvariant, Test {
     SeerAgentRegistry reg;
+    MockPanel panel;
     MockUSDG usdg;
     RegistryHandler handler;
 
@@ -194,12 +202,14 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
             14 days,
             3,
             30 days,
-            7 days
+            7 days,
+            _maxWeight()
         );
         address[] memory s = new address[](2);
         s[0] = makeAddr("slasherA");
         s[1] = makeAddr("slasherB");
-        reg.bindSlashers(s);
+        panel = new MockPanel(address(reg));
+        reg.bindSlashers(s, address(panel));
         handler = new RegistryHandler(reg, usdg, s);
         targetContract(address(handler));
         // One fixed sender. The handler pranks the real callers. On the default fork a
@@ -207,16 +217,20 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
         targetSender(makeAddr("fuzzSender"));
     }
 
+    function _maxWeight() internal pure virtual returns (uint96) {
+        return 0;
+    }
+
     function _sum() internal view returns (uint256 stakeSum) {
         uint256 n = handler.ownerCount();
         for (uint256 i; i < n; ++i) {
-            (uint96 stake,,,,,,,) = reg.agents(handler.owners(i));
+            (uint96 stake,,,,,,,,) = reg.agents(handler.owners(i));
             stakeSum += stake;
         }
     }
 
     function afterInvariant() external view {
-        string[11] memory n = [
+        string[12] memory n = [
             "join",
             "topUp",
             "withdrawFree",
@@ -227,7 +241,8 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
             "unlock",
             "slash",
             "credit",
-            "strike"
+            "strike",
+            "sync"
         ];
         for (uint256 i; i < n.length; ++i) {
             console.log(n[i], handler.ok(bytes32(bytes(n[i]))));
@@ -237,7 +252,7 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
     function invariant_lockedLeStake() public view {
         uint256 n = handler.ownerCount();
         for (uint256 i; i < n; ++i) {
-            (uint96 stake, uint96 locked,,,,,,) = reg.agents(handler.owners(i));
+            (uint96 stake, uint96 locked,,,,,,,) = reg.agents(handler.owners(i));
             assertLe(locked, stake);
         }
     }
@@ -255,7 +270,7 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
         uint256 m = handler.slasherCount();
         for (uint256 i; i < n; ++i) {
             address o = handler.owners(i);
-            (, uint96 locked,,,,,,) = reg.agents(o);
+            (, uint96 locked,,,,,,,) = reg.agents(o);
             uint256 sum;
             for (uint256 j; j < m; ++j) {
                 sum += reg.lockedBy(handler.slashers(j), o);
@@ -268,12 +283,38 @@ contract SeerAgentRegistryInvariant is StdInvariant, Test {
         uint256 n = handler.ownerCount();
         for (uint256 i; i < n; ++i) {
             address o = handler.owners(i);
-            (,, uint64 joinedAt,,, address op,,) = reg.agents(o);
+            (,, uint64 joinedAt,,,, address op,,) = reg.agents(o);
             if (op != address(0)) {
                 assertEq(reg.ownerOfOp(op), o);
                 assertEq(reg.resolve(op), o);
             }
             if (joinedAt != 0) assertEq(reg.ownerOfOp(o), address(0)); // never both
         }
+    }
+
+    /// The panel's tree total is the sum of the stored weights, and each owner's
+    /// tree entry is its stored weight: 0 or its stake capped at MAX_WEIGHT.
+    function invariant_treeTotalEqWeights() public view {
+        uint256 n = handler.ownerCount();
+        uint256 sum;
+        for (uint256 i; i < n; ++i) {
+            address o = handler.owners(i);
+            (uint96 stake,,,,, uint96 w,,,) = reg.agents(o);
+            assertEq(panel.stakeOf(o), w);
+            assertEq(reg.weightOf(o), w);
+            uint96 cap = reg.MAX_WEIGHT();
+            assertTrue(w == 0 || w == (cap != 0 && stake > cap ? cap : stake));
+            sum += w;
+        }
+        assertEq(panel.total(), sum);
+    }
+}
+
+/// @notice The registry invariants with a weight cap of 150 USDG (MIN_STAKE 100).
+/// forge-config: default.invariant.runs = 64
+/// forge-config: default.invariant.depth = 100
+contract SeerAgentRegistryCapInvariant is SeerAgentRegistryInvariant {
+    function _maxWeight() internal pure override returns (uint96) {
+        return 150e6;
     }
 }

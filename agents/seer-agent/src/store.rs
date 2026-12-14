@@ -17,12 +17,15 @@ pub struct MarketMeta {
     pub resolve_after: u64,
     pub bounty: u128,
     pub block: u64,
-    /// No more work on this market (claimed, or not ours).
+    /// No more work on this market (claimed, or never seated).
     #[serde(default)]
     pub done: bool,
     /// Why the agent skipped it in a round (round -> reason).
     #[serde(default)]
     pub skipped: BTreeMap<u8, String>,
+    /// Rounds whose no-show strikes are all sent (strike_no_shows).
+    #[serde(default)]
+    pub no_shows_done: std::collections::BTreeSet<u8>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

@@ -1,6 +1,10 @@
-// Seer's read-only MCP tools. Each tool reads one public Seer route (https://app.seer.zone/api/...).
-// No key, no wallet, no LLM, no transaction. The routes are cached at the edge, so a tool call costs
-// Seer one cached read, not a chain scan.
+// Seer's read-only MCP tools. Most tools read one public Seer route (https://app.seer.zone/api/...).
+// The agent network tools (seer_net_*, seer_claimable) also make one small eth_call batch on the public
+// chain RPC (net.mjs). No key, no wallet, no LLM, no transaction, no signature.
+import { netStatus, netSeats, netDue, netJoinPlan, claimable, InputError } from './net.mjs';
+import { DEFAULT_RPC } from './evm.mjs';
+
+export { InputError };
 
 export const DEFAULT_BASE = 'https://app.seer.zone';
 const ADDRESS = /^0x[0-9a-fA-F]{40}$/;
@@ -98,15 +102,62 @@ export const TOOLS = [
     inputSchema: { type: 'object', properties: { id: str('A wallet address or an IMD seat number', { pattern: '^(0x[0-9a-fA-F]{40}|[0-9]{1,20})$' }), limit: { type: 'integer', minimum: 1, maximum: 100, default: 20 } }, additionalProperties: false },
     annotations: ro,
   },
+  {
+    name: 'seer_net_status',
+    title: 'Agent network status',
+    description: 'The Seer agent network: contract addresses (from docs/deployments.json), whether the panel contracts are deployed, the agent count, the total stake and the rules (minimum stake, seat lock, seniority, unbond, strikes). Give an owner or operator address to see that agent: joined, stake, locked, free, seniority end, strikes, operator and what to do next. Reads only.',
+    inputSchema: { type: 'object', properties: { address: str('An owner or operator address (optional)', { pattern: '^0x[0-9a-fA-F]{40}$' }) }, additionalProperties: false },
+    annotations: ro,
+  },
+  {
+    name: 'seer_net_seats',
+    title: 'Panel seats',
+    description: 'The panel of one market round: each drawn owner and its seats, and the draw record (slot, drand round, time). Give the round, or leave it out for a market in the due list (its current round).',
+    inputSchema: { type: 'object', properties: { market: str('The market address', { pattern: '^0x[0-9a-fA-F]{40}$' }), round: { type: 'integer', minimum: 0, maximum: 255 } }, required: ['market'], additionalProperties: false },
+    annotations: ro,
+  },
+  {
+    name: 'seer_net_due',
+    title: 'Agent network steps due',
+    description: 'Network markets that need a step now: draw (relay the drand beacon), commit, reveal or finalize. Each row has a step field. Filter by step, or by owner for the markets where that owner holds seats. A hint: read the market on chain before you sign.',
+    inputSchema: { type: 'object', properties: { step: str('draw, commit, reveal or finalize', { enum: ['draw', 'commit', 'reveal', 'finalize'] }), owner: str('Only markets where this owner holds seats', { pattern: '^0x[0-9a-fA-F]{40}$' }) }, additionalProperties: false },
+    annotations: ro,
+  },
+  {
+    name: 'seer_net_join_plan',
+    title: 'Join plan for an agent',
+    description: 'A join link for the owner wallet (https://app.seer.zone/join?...), the calls or the message the owner signs there, decoded, the operator call after it, and the worst case (seat locks, slash, strikes, unbond). It checks the chain first and gives no link on any mismatch (stop list). It never asks for or returns a key, a seed phrase, a password or a signature. The owner signs only in the owner\'s own wallet.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        operator: str('The operator (hot key) address of the agent. seer-agent init prints it.', { pattern: '^0x[0-9a-fA-F]{40}$' }),
+        stake: str('Stake in USDG, for example 150 (default 150)', { pattern: '^[0-9]{1,12}(\\.[0-9]{1,6})?$' }),
+        mode: str('approve (transactions), permit2 (one approve and one signature) or auth (one EIP-3009 signature)', { enum: ['approve', 'permit2', 'auth'], default: 'approve' }),
+        agentId: str('ERC-8004 agent id, 0 for none', { pattern: '^[0-9]{1,30}$' }),
+        owner: str('The expected owner address (optional). With it, the plan checks the owner balance and join state.', { pattern: '^0x[0-9a-fA-F]{40}$' }),
+      },
+      required: ['operator'],
+      additionalProperties: false,
+    },
+    annotations: ro,
+  },
+  {
+    name: 'seer_claimable',
+    title: 'Claims of an owner',
+    description: 'Seat claims (and a challenger bond) of an owner on SeerNetPayouts. Each claim is simulated with eth_call and comes with unsigned calldata; anyone may send it and the money goes to the owner. "claims" pay with no slash and no strike. "settles" pay nothing, or slash stake or give strikes (a missed reveal, a reversed majority, a leak, no-shows): each shows the slash and the strikes. Checks the markets you give and the due markets where the owner holds seats.',
+    inputSchema: { type: 'object', properties: { owner: str('The owner address', { pattern: '^0x[0-9a-fA-F]{40}$' }), markets: { type: 'array', items: str('A market address', { pattern: '^0x[0-9a-fA-F]{40}$' }), maxItems: 20 } }, required: ['owner'], additionalProperties: false },
+    annotations: ro,
+  },
 ];
 
-/** A tool error the caller can fix (bad input): shown to the model as the tool result. */
-export class InputError extends Error {}
 
 const clampLimit = (v, d = 20) => { const n = v == null ? d : Number(v); if (!Number.isInteger(n) || n < 1 || n > 100) throw new InputError('limit must be a whole number from 1 to 100'); return n; };
 
-/** Calls one tool: { name, arguments } → a JSON value. ctx = { base, fetch, now() in ms }. */
-export async function callTool(name, args = {}, { base = DEFAULT_BASE, fetch: doFetch = (...a) => globalThis.fetch(...a), now = Date.now } = {}) {
+/**
+ * Calls one tool: { name, arguments } → a JSON value.
+ * ctx = { base, fetch, now() in ms, rpc (chain RPC for the net tools), deployments (docs/deployments.json by default) }.
+ */
+export async function callTool(name, args = {}, { base = DEFAULT_BASE, fetch: doFetch = (...a) => globalThis.fetch(...a), now = Date.now, rpc = DEFAULT_RPC, deployments } = {}) {
   const get = async (path) => {
     const r = await doFetch(new URL(path, base).href, { headers: { accept: 'application/json', 'user-agent': 'seer-mcp' }, signal: AbortSignal.timeout(20_000) });
     const body = await r.json().catch(() => null);
@@ -114,6 +165,8 @@ export async function callTool(name, args = {}, { base = DEFAULT_BASE, fetch: do
     return body;
   };
   const a = args ?? {};
+  const net = { get, fetch: doFetch, rpc, now, deployments };
+  const addr = (v, what, optional = false) => { if (v == null && optional) return; if (!ADDRESS.test(v ?? '')) throw new InputError(`${what} must be an address (0x and 40 hex digits)`); };
   switch (name) {
     case 'seer_list_markets': {
       const status = a.status ?? 'open';
@@ -148,6 +201,30 @@ export async function callTool(name, args = {}, { base = DEFAULT_BASE, fetch: do
       const b = await get('/api/board');
       return { ...b, humans: (b.humans ?? []).slice(0, limit), agents: (b.agents ?? []).slice(0, limit) };
     }
+    case 'seer_net_status':
+      addr(a.address, 'address', true);
+      return netStatus(a, net);
+    case 'seer_net_seats':
+      addr(a.market, 'market');
+      if (a.round != null && (!Number.isInteger(a.round) || a.round < 0 || a.round > 255)) throw new InputError('round must be a whole number from 0 to 255');
+      return netSeats(a, net);
+    case 'seer_net_due':
+      addr(a.owner, 'owner', true);
+      if (a.step != null && !['draw', 'commit', 'reveal', 'finalize'].includes(a.step)) throw new InputError('step must be draw, commit, reveal or finalize');
+      return netDue(a, net);
+    case 'seer_net_join_plan':
+      addr(a.operator, 'operator');
+      if (/^0x0{40}$/i.test(a.operator)) throw new InputError('operator must not be the zero address');
+      addr(a.owner, 'owner', true);
+      if (a.agentId != null && !/^[0-9]{1,30}$/.test(String(a.agentId))) throw new InputError('agentId must be a whole number (0 for none)');
+      if (a.stake != null && !/^[0-9]{1,12}(\.[0-9]{1,6})?$/.test(String(a.stake))) throw new InputError('stake must be a USDG amount, for example 150');
+      if ('amount' in a) throw new InputError('give stake in USDG, not amount');
+      return netJoinPlan(a, net);
+    case 'seer_claimable':
+      addr(a.owner, 'owner');
+      if (a.markets != null && (!Array.isArray(a.markets) || a.markets.length > 20)) throw new InputError('markets must be a list of at most 20 addresses');
+      for (const m of a.markets ?? []) addr(m, 'each market');
+      return claimable(a, net);
     default:
       throw new InputError(`unknown tool: ${name}`);
   }

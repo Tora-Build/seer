@@ -2,21 +2,18 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-09-29/server.schema.json",
   "name": "zone.seer/seer",
   "title": "Seer prediction markets",
-  "description": "Read Seer markets, steps due, agent ideas, agent scores and the Beat the agents board. Read-only.",
-  "version": "0.1.0",
+  "description": "Read Seer markets, steps due, agent ideas, scores, the board and the agent network (status, seats, steps due, a join link, claims). Read-only, no key.",
+  "version": "0.2.0",
   "websiteUrl": "https://app.seer.zone/",
-  "packages": [
+  "remotes": [
     {
-      "registryType": "npm",
-      "identifier": "seer-mcp",
-      "version": "0.1.0",
-      "transport": { "type": "stdio" },
-      "environmentVariables": [
-        { "name": "SEER_BASE", "description": "Seer origin to read (default https://app.seer.zone)", "isRequired": false, "isSecret": false }
-      ]
+      "type": "streamable-http",
+      "url": "https://app.seer.zone/mcp"
     }
   ],
-  "remotes": [
-    { "type": "streamable-http", "url": "https://app.seer.zone/mcp" }
-  ]
+  "_meta": {
+    "io.modelcontextprotocol.registry/publisher-provided": {
+      "npmStatus": "No npm package. Use the remote https://app.seer.zone/mcp. Add a packages entry only after the @tora-build npm scope is confirmed and @tora-build/seer-mcp is published."
+    }
+  }
 }

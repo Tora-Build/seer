@@ -20,6 +20,11 @@ pub struct TxPolicy {
     pub allow: Vec<Allow>,
     pub max_gas_per_tx: u64,
     pub max_gas_per_day: u64,
+    /// Gas of the day kept for the agent's own votes (commitVote, revealVote).
+    /// Relays for others (draw, noShow) may not use it, so a missed reveal never
+    /// comes from relays.
+    #[serde(default = "default_vote_reserve")]
+    pub vote_reserve_gas: u64,
     #[serde(default = "zero")]
     pub max_x402_spend_per_day: String,
 }
@@ -27,7 +32,7 @@ pub struct TxPolicy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Allow {
-    /// "votes", "registry" or an address.
+    /// "votes", "registry", "payouts", "panel" or an address.
     pub contract: String,
     pub functions: Vec<String>,
 }
@@ -45,6 +50,14 @@ pub struct VotePolicy {
     #[serde(default)]
     pub markets: Vec<Address>,
 }
+
+fn default_vote_reserve() -> u64 {
+    5_000_000
+}
+
+/// Calls the agent sends for other markets or owners. They may not use the gas
+/// kept for votes.
+pub const RELAYS: [&str; 2] = ["draw", "noShow"];
 
 fn zero() -> String {
     "0".into()
@@ -112,6 +125,8 @@ impl Policy {
         match name {
             "votes" => Some(cfg.votes),
             "registry" => Some(cfg.registry),
+            "payouts" => cfg.payouts,
+            "panel" => cfg.panel,
             other => other.parse().ok(),
         }
     }
@@ -144,6 +159,17 @@ impl Policy {
                 "policy: gas today {} + {gas} is above max_gas_per_day {}",
                 usage.gas,
                 self.tx.max_gas_per_day
+            );
+        }
+        let relay_cap = self
+            .tx
+            .max_gas_per_day
+            .saturating_sub(self.tx.vote_reserve_gas);
+        if RELAYS.contains(&function) && usage.gas.saturating_add(gas) > relay_cap {
+            bail!(
+                "policy: gas today {} + {gas} for {function} is above {relay_cap} \
+                 (max_gas_per_day less vote_reserve_gas, kept for commits and reveals)",
+                usage.gas
             );
         }
         Ok(())
@@ -199,6 +225,7 @@ mod tests {
         let mut c = Config::starter();
         c.votes = Address::repeat_byte(1);
         c.registry = Address::repeat_byte(2);
+        c.payouts = Some(Address::repeat_byte(3));
         c
     }
 
@@ -231,7 +258,20 @@ mod tests {
             p.check_tx(&c, Address::repeat_byte(9), "commitVote", 1, u)
                 .is_err()
         );
-        assert!(p.check_tx(&c, c.votes, "commitVote", 2_000_000, u).is_err());
+        assert!(p.check_tx(&c, c.votes, "draw", 2_000_000, u).is_ok());
+        assert!(p.check_tx(&c, c.votes, "noShow", 200_000, u).is_err());
+        assert!(p.check_tx(&c, c.votes, "claim", 200_000, u).is_err());
+        let pay = c.payouts.unwrap();
+        assert!(p.check_tx(&c, pay, "claim", 200_000, u).is_ok());
+        assert!(p.check_tx(&c, pay, "reclaimBounty", 200_000, u).is_err());
+        assert!(p.check_tx(&c, c.registry, "sync", 200_000, u).is_ok());
+        // No payouts address known yet: a "payouts" rule allows nothing.
+        let mut c0 = c.clone();
+        c0.payouts = None;
+        assert!(p.check_tx(&c0, Address::ZERO, "claim", 200_000, u).is_err());
+        assert!(p.check_tx(&c, c.votes, "commitVote", 6_000_000, u).is_err());
+        // A re-vote draw (15 seats) with a few hundred agents fits one tx.
+        assert!(p.check_tx(&c, c.votes, "draw", 3_800_000, u).is_ok());
         let full = Usage {
             day: 0,
             votes: 0,
@@ -241,5 +281,33 @@ mod tests {
             p.check_tx(&c, c.votes, "commitVote", 200_000, full)
                 .is_err()
         );
+    }
+
+    /// Relays (draw, noShow) cannot use the gas kept for the agent's own votes.
+    #[test]
+    fn relays_leave_the_vote_reserve() {
+        let s = Policy::EXAMPLE.replace(
+            "{ contract = \"votes\", functions = [\"commitVote\", \"revealVote\", \"finalize\", \"draw\"] }",
+            "{ contract = \"votes\", functions = [\"commitVote\", \"revealVote\", \"finalize\", \"draw\", \"noShow\"] }",
+        );
+        let p = Policy::parse(&s).unwrap();
+        assert_eq!(p.tx.vote_reserve_gas, 5_000_000);
+        let c = cfg();
+        let used = Usage {
+            day: 0,
+            votes: 0,
+            gas: 24_500_000,
+        };
+        // 24.5M + 1M is above 30M - 5M: no draw or noShow.
+        assert!(p.check_tx(&c, c.votes, "draw", 1_000_000, used).is_err());
+        assert!(p.check_tx(&c, c.votes, "noShow", 1_000_000, used).is_err());
+        // The reveal still fits.
+        assert!(p.check_tx(&c, c.votes, "revealVote", 300_000, used).is_ok());
+        assert!(p.check_tx(&c, c.votes, "commitVote", 300_000, used).is_ok());
+        let low = Usage {
+            gas: 1_000_000,
+            ..used
+        };
+        assert!(p.check_tx(&c, c.votes, "draw", 1_000_000, low).is_ok());
     }
 }

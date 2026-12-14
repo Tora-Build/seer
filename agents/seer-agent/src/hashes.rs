@@ -199,6 +199,22 @@ pub fn usdg_domain(chain_id: u64, token: Address) -> Eip712Domain {
     }
 }
 
+/// EIP-712 names of the stake tokens the setup wizard knows: real USDG and the
+/// testnet Mock USDG. The wizard takes one only if the domain separator it gives
+/// equals the token's own DOMAIN_SEPARATOR().
+pub const TOKEN_NAMES: [&str; 2] = [USDG_NAME, "Mock USDG"];
+
+/// A token domain with a given name and version (EIP-3009, EIP-2612).
+pub fn token_domain(name: &str, version: &str, chain_id: u64, token: Address) -> Eip712Domain {
+    Eip712Domain::new(
+        Some(name.to_string().into()),
+        Some(version.to_string().into()),
+        Some(U256::from(chain_id)),
+        Some(token),
+        None,
+    )
+}
+
 /// Permit2 domain (no version).
 pub fn permit2_domain(chain_id: u64) -> Eip712Domain {
     eip712_domain! {

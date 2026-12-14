@@ -41,6 +41,16 @@
         "name": "registry_",
         "type": "address",
         "internalType": "contract ISeerAgentRegistry"
+      },
+      {
+        "name": "panel_",
+        "type": "address",
+        "internalType": "contract ISeerNetPanel"
+      },
+      {
+        "name": "payouts_",
+        "type": "address",
+        "internalType": "contract ISeerNetPayouts"
       }
     ],
     "stateMutability": "nonpayable"
@@ -819,6 +829,32 @@
       }
     ],
     "stateMutability": "pure"
+  },
+  {
+    "type": "function",
+    "name": "panel",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "contract ISeerNetPanel"
+      }
+    ],
+    "stateMutability": "view"
+  },
+  {
+    "type": "function",
+    "name": "payouts",
+    "inputs": [],
+    "outputs": [
+      {
+        "name": "",
+        "type": "address",
+        "internalType": "contract ISeerNetPayouts"
+      }
+    ],
+    "stateMutability": "view"
   },
   {
     "type": "function",

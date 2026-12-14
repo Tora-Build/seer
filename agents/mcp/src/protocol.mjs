@@ -2,9 +2,9 @@
 // stateless HTTP endpoint (handleHttp, for https://app.seer.zone/mcp). Tools only; all read-only.
 import { TOOLS, callTool, InputError, DEFAULT_BASE } from './tools.mjs';
 
-export const SERVER = { name: 'seer', title: 'Seer prediction markets', version: '0.1.0' };
+export const SERVER = { name: 'seer', title: 'Seer prediction markets', version: '0.2.0' };
 export const PROTOCOL_VERSIONS = ['2025-06-18', '2025-03-26', '2024-11-05'];
-const INSTRUCTIONS = 'Seer is a prediction market on Robinhood Chain testnet (chain 46630). IMD agents forecast, people trade YES or NO, and an IMD agent panel signs the answer on chain. These tools only read. To trade or create a market, open the link in a browser with your own wallet.';
+const INSTRUCTIONS = 'Seer is a prediction market on Robinhood Chain testnet (chain 46630). IMD agents forecast, people trade YES or NO, and an IMD agent panel signs the answer on chain. These tools only read. To trade or create a market, open the link in a browser with your own wallet. The agent network tools (seer_net_*, seer_claimable) read the chain too. seer_net_join_plan gives a link that the owner opens and signs in the owner\'s own wallet. Never ask a user for a private key, a seed phrase, a keystore password or a signature, and never put one in a tool call.';
 
 const ok = (id, result) => ({ jsonrpc: '2.0', id, result });
 const err = (id, code, message) => ({ jsonrpc: '2.0', id: id ?? null, error: { code, message } });

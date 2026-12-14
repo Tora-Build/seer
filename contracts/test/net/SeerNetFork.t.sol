@@ -12,6 +12,11 @@ import {ISeerNet} from "src/net/ISeerNet.sol";
 import {SeerNetAdjudicator} from "src/net/SeerNetAdjudicator.sol";
 import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
 import {SeerNetLens} from "src/net/SeerNetLens.sol";
+import {SeerNetPanel} from "src/net/SeerNetPanel.sol";
+import {SeerNetPayouts} from "src/net/SeerNetPayouts.sol";
+import {ISeerNetPanel} from "src/net/ISeerNetPanel.sol";
+import {ISeerNetPayouts} from "src/net/ISeerNetPayouts.sol";
+import {DrandTestKey} from "test/net/DrandTestKey.sol";
 import {SeerNetReputation} from "src/net/SeerNetReputation.sol";
 import {IReputationRegistry} from "src/net/IReputationRegistry.sol";
 
@@ -21,9 +26,11 @@ interface IIdentityRegister {
 
 /// @notice The network path on node A's real core (a 46630 fork): the real
 ///         MarketFactory admits SeerNetAdjudicator by its profileHash, a market opens
-///         with Mock USDG, agents vote, and the network answer settles the real
-///         market. A second test: an IMD answer replaces the network answer on the
-///         real core (a veto, then resolve again).
+///         with Mock USDG, the real SeerNetPanel draws seats with a beacon of the
+///         local test key (checked on the fork's EIP-2537 precompiles), agents vote,
+///         and the network answer settles the real market. A second test: an IMD
+///         answer replaces the network answer on the real core (a veto, then resolve
+///         again).
 contract SeerNetForkTest is NodeAFork {
     string internal constant SQF =
         unicode"§question Will X happen?\n§rule YES if X; NO otherwise; INVALID only if X is cancelled.\n§deadline 2026-10-20T21:30:00Z";
@@ -39,33 +46,91 @@ contract SeerNetForkTest is NodeAFork {
     SeerNetAdjudicator internal adj;
     SeerNetVotes internal votes;
     SeerNetLens internal lens;
+    SeerNetPanel internal panel;
+    SeerNetPayouts internal payouts;
     uint64 internal DEADLINE;
     address[3] internal agents;
 
     function setUp() public override {
         super.setUp();
-        reg = new SeerAgentRegistry(IERC20(address(stable)), address(0), 100e6, 20e6, 1 days, 2 days, 3, 30 days, 7 days);
-        adj = new SeerNetAdjudicator(address(mf), 3600, GUARD, FEES, vm.addr(PK), 86400, 24 hours, reg);
+        reg = new SeerAgentRegistry(IERC20(address(stable)), address(0), 100e6, 20e6, 1 days, 2 days, 3, 30 days, 7 days, 0);
+        panel = new SeerNetPanel(
+            address(reg),
+            DrandTestKey.PK,
+            uint64(block.timestamp) - 1 days,
+            3,
+            DrandTestKey.NOBLE_ROUND,
+            DrandTestKey.NOBLE_SIG
+        );
+        payouts = new SeerNetPayouts(reg);
+        adj = new SeerNetAdjudicator(
+            address(mf),
+            3600,
+            GUARD,
+            FEES,
+            vm.addr(PK),
+            86400,
+            24 hours,
+            reg,
+            ISeerNetPanel(address(panel)),
+            ISeerNetPayouts(address(payouts))
+        );
         votes = adj.votes();
+        payouts.bindVotes(address(votes));
+        address[] memory v = new address[](1);
+        v[0] = address(votes);
+        panel.bindVotes(v);
         lens = new SeerNetLens(votes);
         address[] memory s = new address[](1);
-        s[0] = address(votes);
-        reg.bindSlashers(s);
+        s[0] = address(payouts);
+        reg.bindSlashers(s, address(panel));
         _admit(address(adj), CREATOR);
         for (uint256 i; i < 3; ++i) {
             agents[i] = makeAddr(string.concat("forkAgent", vm.toString(i)));
-            stable.mint(agents[i], 100e6);
+            stable.mint(agents[i], 400e6);
             vm.startPrank(agents[i]);
             stable.approve(address(reg), type(uint256).max);
-            reg.join(100e6, 0, "");
+            reg.join(400e6, 0, "");
             vm.stopPrank();
         }
+        // Agents enter the stake tree once SENIORITY old (sync).
+        vm.warp(block.timestamp + 1 days);
+        for (uint256 i; i < 3; ++i) reg.sync(agents[i]);
         DEADLINE = uint64(block.timestamp) + 3 days;
         stable.mint(CREATOR, 10_000e6);
         vm.startPrank(CREATOR);
         stable.approve(address(mf), type(uint256).max);
-        stable.approve(address(votes), type(uint256).max);
+        stable.approve(address(payouts), type(uint256).max);
         vm.stopPrank();
+    }
+
+    /// Draws the current round of `market` with the test key's beacon.
+    function _draw(address market) internal {
+        uint64 slot = votes.netMarket(market).drawAt;
+        uint64 br = panel.beaconRoundOf(slot);
+        uint256 t = panel.beaconTime(br);
+        if (block.timestamp < t) vm.warp(t);
+        votes.draw(market, DrandTestKey.sign(br));
+    }
+
+    /// Seated agents commit `o`, reveal it, and the round is finalized.
+    function _commitReveal(address market, uint8 o, uint256 salt) internal {
+        _draw(market);
+        uint64 start = votes.netMarket(market).roundStart;
+        for (uint256 i; i < 3; ++i) {
+            if (votes.voteOf(market, agents[i]).seated & (uint32(1) << votes.netMarket(market).round) == 0) continue;
+            bytes32 h = votes.commitHashOf(agents[i], market, o, EV, bytes32(i + salt));
+            vm.prank(agents[i]);
+            votes.commitVote(market, h);
+        }
+        vm.warp(start + 12 hours);
+        for (uint256 i; i < 3; ++i) {
+            if (votes.voteOf(market, agents[i]).seated & (uint32(1) << votes.netMarket(market).round) == 0) continue;
+            vm.prank(agents[i]);
+            votes.revealVote(market, o, EV, bytes32(i + salt), "ipfs://ev");
+        }
+        vm.warp(start + 18 hours);
+        votes.finalize(market);
     }
 
     function _create() internal returns (address market) {
@@ -95,19 +160,7 @@ contract SeerNetForkTest is NodeAFork {
         c.bounty = 30e6;
         vm.prank(CREATOR);
         votes.openNet(market, c, 0, "");
-        vm.warp(DEADLINE);
-        for (uint256 i; i < 3; ++i) {
-            bytes32 h = votes.commitHashOf(agents[i], market, o, EV, bytes32(i + 1));
-            vm.prank(agents[i]);
-            votes.commitVote(market, h);
-        }
-        vm.warp(DEADLINE + 12 hours);
-        for (uint256 i; i < 3; ++i) {
-            vm.prank(agents[i]);
-            votes.revealVote(market, o, EV, bytes32(i + 1), "ipfs://ev");
-        }
-        vm.warp(DEADLINE + 18 hours);
-        votes.finalize(market);
+        _commitReveal(market, o, 1);
     }
 
     function test_fork_networkAnswerSettles() public {
@@ -120,9 +173,17 @@ contract SeerNetForkTest is NodeAFork {
         assertTrue(ITruthMarket(market).isSettled());
         assertEq(ITruthMarket(market).winningOutcome(), 1);
         assertEq(lens.resultFor(market), bytes32(uint256(1)));
-        for (uint256 i; i < 3; ++i) votes.claim(market, agents[i]);
-        assertEq(stable.balanceOf(agents[0]), 10e6);
-        assertEq(reg.freeStake(agents[0]), 100e6);
+        uint256 paid;
+        for (uint256 i; i < 3; ++i) {
+            uint8 seats = panel.seatsOf(address(votes), market, 0, agents[i]);
+            if (seats == 0) continue;
+            payouts.claim(market, agents[i]);
+            assertEq(stable.balanceOf(agents[i]), uint256(30e6) * seats / 7);
+            assertEq(reg.freeStake(agents[i]), 400e6);
+            paid += stable.balanceOf(agents[i]);
+        }
+        assertEq(votes.netMarket(market).filled, 7);
+        assertApproxEqAbs(paid, 30e6, 3);
     }
 
     function test_fork_imdReplacesNetworkAnswer() public {
@@ -146,36 +207,28 @@ contract SeerNetForkTest is NodeAFork {
         address market = _create();
         _vote(market, 1); // network says YES
         address chal = address(0xC4A1);
-        stable.mint(chal, 10e6);
+        stable.mint(chal, 20e6); // the bond floor: one LOCK
         vm.startPrank(chal);
-        stable.approve(address(votes), type(uint256).max);
+        stable.approve(address(payouts), type(uint256).max);
         votes.challenge(market, EV, "");
         vm.stopPrank();
-        uint256 t = block.timestamp;
-        for (uint256 i; i < 3; ++i) {
-            bytes32 h = votes.commitHashOf(agents[i], market, 2, EV, bytes32(i + 11));
-            vm.prank(agents[i]);
-            votes.commitVote(market, h);
-        }
-        vm.warp(t + 12 hours);
-        for (uint256 i; i < 3; ++i) {
-            vm.prank(agents[i]);
-            votes.revealVote(market, 2, EV, bytes32(i + 11), "");
-        }
-        vm.warp(t + 18 hours);
-        votes.finalize(market);
+        assertEq(votes.netMarket(market).k, 15);
+        _commitReveal(market, 2, 11);
+        assertGe(votes.netMarket(market).revealed, 11);
         assertTrue(ITruthMarket(market).isAttested());
         vm.warp(adj.getMarketState(market).vetoEndsAt);
         adj.settle(market);
         assertEq(ITruthMarket(market).winningOutcome(), 0);
-        for (uint256 i; i < 3; ++i) votes.claim(market, agents[i]);
+        for (uint256 i; i < 3; ++i) {
+            if (votes.voteOf(market, agents[i]).seated != 0) payouts.claim(market, agents[i]);
+        }
         // They were the attested YES majority: switching in the re-vote does not
-        // undo it. Slashed, no pay.
-        assertEq(stable.balanceOf(agents[0]), 0);
+        // undo it. Their round-0 seats are slashed (half to the challenger).
+        (,, ISeerNetPanel.DrawRec memory d0) = panel.panelOf(address(votes), market, 0);
         uint256 half = uint256(votes.LOCK()) / 2;
-        votes.claimReward(market, bytes32(0)); // no IMD answer: the challenger
-        votes.claimBond(market); // right: bond back
-        assertEq(stable.balanceOf(chal), 10e6 + 3 * half);
+        payouts.claimReward(market, bytes32(0)); // no IMD answer: the challenger
+        payouts.claimBond(market); // right: bond back
+        assertEq(stable.balanceOf(chal), 20e6 + d0.filled * half);
     }
 
     /// publishReputation writes to the real ERC-8004 ReputationRegistry (v2.0.0)
@@ -210,7 +263,7 @@ contract SeerNetForkTest is NodeAFork {
 
     function _proof(address m, bytes32 id, uint256 answer, uint64 issuedAt) internal view returns (bytes memory) {
         IMDAttestation.Certificate memory c;
-        (bytes32 qh,,,, uint16 panel, uint16 quorum) = adj.semanticBindings(m);
+        (bytes32 qh,,,, uint16 imdPanel, uint16 quorum) = adj.semanticBindings(m);
         c.requestId = id;
         c.chainId = 1;
         c.questionHash = qh;
@@ -220,7 +273,7 @@ contract SeerNetForkTest is NodeAFork {
         c.toBlock = FROM;
         c.blockHash = bytes32(uint256(1));
         c.panelJobId = id;
-        c.panelSize = panel;
+        c.panelSize = imdPanel;
         c.quorum = quorum;
         c.agreed = quorum;
         c.issuedAt = issuedAt;

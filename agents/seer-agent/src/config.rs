@@ -22,6 +22,14 @@ pub struct Config {
     pub adjudicator: Address,
     /// Stake and bounty token.
     pub token: Address,
+    /// SeerNetPanel (the stake tree and the draw). Empty: the agent reads
+    /// votes.panel(). If set, it must be the same.
+    #[serde(default)]
+    pub panel: Option<Address>,
+    /// SeerNetPayouts (claims, locks, bounties). Empty: the agent reads
+    /// votes.payouts(). If set, it must be the same.
+    #[serde(default)]
+    pub payouts: Option<Address>,
     /// Cold owner address (public). The agent never holds its key.
     #[serde(default)]
     pub owner: Option<Address>,
@@ -59,6 +67,24 @@ pub struct Config {
     /// Fetch cited pages to hash them. Off only in tests.
     #[serde(default = "d_true")]
     pub fetch_citations: bool,
+    /// Relay the drand beacon and draw the panel when a draw is due. Any agent may
+    /// do it; the first one wins, and the others see the draw done.
+    #[serde(default = "d_true")]
+    pub relay_draws: bool,
+    /// Seconds after the beacon time to wait before this agent relays a draw. The
+    /// agent adds a fixed part from its key, so agents do not all send at once.
+    #[serde(default = "d_draw_spread")]
+    pub draw_spread_secs: u64,
+    /// Send noShow for other seated owners that did not commit (one strike each).
+    /// It costs gas and helps nobody directly, so it is off by default.
+    #[serde(default)]
+    pub strike_no_shows: bool,
+    /// Call registry.sync(owner) when the owner's cool-off ended and its weight is
+    /// not back in the stake tree.
+    #[serde(default = "d_true")]
+    pub auto_sync: bool,
+    #[serde(default)]
+    pub drand: DrandConfig,
     pub runner: RunnerConfig,
     #[serde(default)]
     pub pipeline: PipelineConfig,
@@ -98,6 +124,27 @@ pub struct RunnerConfig {
     pub provider: Option<String>,
     #[serde(default)]
     pub model_version: Option<String>,
+}
+
+/// drand relays for the panel beacon. The chain hash is fixed in the code
+/// (quicknet), and the panel checks each beacon on chain.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DrandConfig {
+    /// HTTP relays, tried in order.
+    #[serde(default = "d_drand_urls")]
+    pub urls: Vec<String>,
+    #[serde(default = "d_drand_timeout")]
+    pub timeout_secs: u64,
+}
+
+impl Default for DrandConfig {
+    fn default() -> Self {
+        Self {
+            urls: d_drand_urls(),
+            timeout_secs: d_drand_timeout(),
+        }
+    }
 }
 
 /// Pipeline settings.
@@ -146,6 +193,18 @@ fn d_min_commit_left() -> u64 {
 fn d_timeout() -> u64 {
     600
 }
+fn d_draw_spread() -> u64 {
+    240
+}
+fn d_drand_urls() -> Vec<String> {
+    crate::drand::DEFAULT_URLS
+        .iter()
+        .map(|s| s.to_string())
+        .collect()
+}
+fn d_drand_timeout() -> u64 {
+    10
+}
 fn d_pipeline() -> String {
     "route-solve-oversee-v1".into()
 }
@@ -171,6 +230,8 @@ impl Config {
             votes: Address::ZERO,
             adjudicator: Address::ZERO,
             token: Address::ZERO,
+            panel: None,
+            payouts: None,
             owner: None,
             from_block: 0,
             log_chunk: d_log_chunk(),
@@ -183,6 +244,11 @@ impl Config {
             auto_claim: true,
             min_commit_left_secs: d_min_commit_left(),
             fetch_citations: true,
+            relay_draws: true,
+            draw_spread_secs: d_draw_spread(),
+            strike_no_shows: false,
+            auto_sync: true,
+            drand: DrandConfig::default(),
             runner: RunnerConfig {
                 kind: "claude".into(),
                 model: String::new(),

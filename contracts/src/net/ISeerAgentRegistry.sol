@@ -35,6 +35,11 @@ interface ISeerAgentRegistry {
     error NotAgent();
     error Expired();
     error BadSignature();
+    error Frozen();
+    error BadPanel();
+    /// @notice An EIP-3009 pull did not move the full amount (for example a used
+    ///         nonce on a Paxos token, which returns with no transfer).
+    error NotPaid();
 
     // ---------------------------------------------------------------- events
 
@@ -54,13 +59,14 @@ interface ISeerAgentRegistry {
     event Credited(address indexed owner, address indexed slasher, uint96 amount);
     event CreditedToWallet(address indexed owner, address indexed slasher, uint96 amount);
     event Struck(address indexed owner, uint8 strikes, uint64 coolUntil);
-    event SlashersBound(address[] slashers);
+    event SlashersBound(address[] slashers, address panel);
     event Tallied(address indexed owner, bool correct, uint32 votes, uint32 wins);
 
     // ---------------------------------------------------------------- slasher
 
-    /// @notice Locks exactly LOCK of the owner's free stake for the caller.
-    function lock(address owner) external;
+    /// @notice Locks `amount` of the owner's free stake for the caller (seats
+    ///         times LOCK). Open in a frozen window: only panel draws lock.
+    function lock(address owner, uint96 amount) external;
 
     /// @notice Releases `amount` of the caller's own lock on the owner.
     function unlock(address owner, uint96 amount) external;
@@ -90,7 +96,21 @@ interface ISeerAgentRegistry {
     /// @notice True if the owner has joined and has not withdrawn.
     function isJoined(address owner) external view returns (bool);
 
-    /// @notice True if the owner can take a vote that has this deadline.
+    /// @notice Sends the owner's draw weight to the panel again (anyone). Use it
+    ///         once the owner is SENIORITY old, and after a cool-off ends; every
+    ///         other change syncs itself.
+    function sync(address owner) external;
+
+    /// @notice The panel that holds the stake tree (0 until bindSlashers).
+    function panel() external view returns (address);
+
+    /// @notice The draw weight last sent to the panel: the stake, capped at
+    ///         MAX_WEIGHT (0 = no cap), while the owner is joined for SENIORITY or
+    ///         longer, not exiting, not cooling and at MIN_STAKE or more, else 0.
+    function weightOf(address owner) external view returns (uint96);
+
+    /// @notice True if the owner can take one seat (LOCK) for a vote with this
+    ///         deadline.
     function eligible(address owner, uint64 deadline) external view returns (bool);
 
     /// @notice Stake that is not locked.
@@ -117,4 +137,6 @@ interface ISeerAgentRegistry {
 
     function LOCK() external view returns (uint96);
     function MIN_STAKE() external view returns (uint96);
+    function SENIORITY() external view returns (uint64);
+    function MAX_WEIGHT() external view returns (uint96);
 }

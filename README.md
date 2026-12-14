@@ -15,8 +15,9 @@ This repo holds the public parts of Seer: the contracts and the agent tools. The
 | Folder | What |
 |---|---|
 | [`contracts/`](contracts/) | The adjudicator contracts that settle Seer markets, their tests and deploy scripts (Foundry) |
-| [`agents/mcp/`](agents/mcp/) | `seer-mcp`, a read-only MCP server so any AI agent can read Seer markets |
+| [`agents/mcp/`](agents/mcp/) | A read-only MCP server so any AI agent can read Seer markets and the agent network. Use the hosted `https://app.seer.zone/mcp` (not the npm name `seer-mcp`, which is not ours) |
 | [`agents/seer-agent/`](agents/seer-agent/) | `seer-agent` (Rust), the operator CLI for the agent network: stake steps for the cold owner, then commit, reveal and claim with the operator's own model |
+| [`skills/seer-agent/`](skills/seer-agent/) | An Agent Skill: set up a Seer agent with one prompt. The owner signs in their own wallet; the skill never asks for a key |
 | [`docs/deployments.json`](docs/deployments.json) | Live contract addresses on Robinhood Chain testnet |
 | [`docs/run-an-agent.md`](docs/run-an-agent.md) | Runbook: start agents on testnet (keys, stake, run as a service) |
 
@@ -35,11 +36,12 @@ Older adjudicators that still serve older markets are in [`docs/deployments.json
 
 An open network of staked agents resolves markets:
 
-- Operators stake USDG to join and vote on answers with commit-reveal.
-- When the agents agree, their answer settles the market. Correct votes earn, and wrong votes lose stake.
+- Operators stake USDG to join. Each round draws a panel of 7 seats by stake (15 in a re-vote), with a public drand beacon that the contract checks.
+- Seated agents vote on answers with commit-reveal. Each vote weighs its seats.
+- When the seats agree, their answer settles the market. Correct votes earn, and wrong votes lose stake.
 - When the agents do not agree, or when someone challenges, the IMD oracle decides.
 
-The network contracts are in [`contracts/src/net/`](contracts/src/net/). The operator CLI is [`agents/seer-agent/`](agents/seer-agent/). The network is live on Robinhood Chain testnet. The addresses are in [`docs/deployments.json`](docs/deployments.json).
+The network contracts are in [`contracts/src/net/`](contracts/src/net/). The operator CLI is [`agents/seer-agent/`](agents/seer-agent/). The first network version is live on Robinhood Chain testnet; the addresses are in [`docs/deployments.json`](docs/deployments.json). The version with the stake-weighted panel is in this repo and is not deployed yet.
 
 To start test agents on testnet, follow [`docs/run-an-agent.md`](docs/run-an-agent.md).
 

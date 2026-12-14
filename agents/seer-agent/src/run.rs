@@ -1,20 +1,25 @@
-//! The agent loop: find markets in their commit phase, answer, write the outbox,
-//! commit, reveal, finalize and claim.
+//! The agent loop: draw the panel when a draw is due, find markets where the
+//! owner holds seats in the commit phase, answer, write the outbox, commit,
+//! reveal, finalize and claim.
 
-use crate::abi::SeerNetVotes;
-use crate::chain::{self, Chain, F_COMMITTED, F_LOCKED, F_REVEALED, F_SLASHED, NetMarket};
+use crate::abi::{SeerAgentRegistry, SeerNetPayouts, SeerNetVotes};
+use crate::chain::{
+    self, Chain, F_COMMITTED, F_REVEALED, F_SLASHED, NetMarket, P_CLAIMED, P_SEATED,
+};
 use crate::config::Config;
+use crate::drand::BeaconSource;
 use crate::evidence::{self, Citation, Evidence, Inference};
 use crate::hashes::{self, NO, YES, outcome_name};
 use crate::outbox::{self, ChainVote, Entry, Next, Outbox, Stage};
 use crate::pipeline::{self, Decision, Fetcher, Question, Settings};
-use crate::policy::{MarketFacts, Policy};
+use crate::policy::{MarketFacts, Policy, Usage};
 use crate::runner::Runner;
 use crate::store::{MarketMeta, Store};
 use crate::util::{day, rfc3339, write_atomic};
-use alloy::primitives::{Address, B256, keccak256};
+use alloy::primitives::{Address, B256, Bytes, keccak256};
 use alloy::signers::local::PrivateKeySigner;
 use anyhow::{Context, Result};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -25,12 +30,49 @@ const STEP_TIMEOUT: Duration = Duration::from_secs(600);
 #[derive(Debug, Default, Clone)]
 pub struct Report {
     pub found: Vec<Address>,
+    /// Panels this agent drew (it relayed the beacon).
+    pub drawn: Vec<Address>,
     pub committed: Vec<(Address, u8)>,
     pub revealed: Vec<(Address, u8)>,
     pub finalized: Vec<Address>,
     pub claimed: Vec<Address>,
+    /// noShow strikes this agent sent: (market, owner, round).
+    pub no_shows: Vec<(Address, Address, u8)>,
+    /// registry.sync(owner) was sent (the cool-off ended).
+    pub synced: bool,
     pub skipped: Vec<(Address, String)>,
     pub errors: Vec<(Address, String)>,
+}
+
+/// Why the agent did not commit in a round. `retry` is true when the reason can
+/// pass (a model or runner error, too few citations fetched, the daily vote cap):
+/// a seated agent then tries again on a later tick, because no commit gives a
+/// no-show strike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Skip {
+    pub why: String,
+    pub retry: bool,
+}
+
+impl Skip {
+    fn last(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            retry: false,
+        }
+    }
+    fn again(why: impl Into<String>) -> Self {
+        Self {
+            why: why.into(),
+            retry: true,
+        }
+    }
+}
+
+/// Wait before the next try of a seated skip that can pass: 1, 2, 4 ... minutes,
+/// at most 30 minutes.
+pub fn retry_wait(tries: u32) -> u64 {
+    (60u64 << tries.min(5)).min(1800)
 }
 
 pub struct Agent {
@@ -44,6 +86,17 @@ pub struct Agent {
     pub store: Store,
     pub owner: Address,
     pub operator: Address,
+    /// Where draw beacons come from (drand relays; tests set fixed ones).
+    pub beacons: BeaconSource,
+    /// Beacons that the panel accepted (round -> EIP-2537 signature).
+    beacon_cache: HashMap<u64, Vec<u8>>,
+    /// Seated skips to try again: (market, round) -> (tries, next try time).
+    retry_at: HashMap<(Address, u8), (u32, u64)>,
+    /// Registry LOCK (one seat) and MIN_STAKE.
+    pub lock: u128,
+    pub min_stake: u128,
+    /// Registry SENIORITY (seconds from the join to the stake tree).
+    pub seniority: u64,
     /// The single-instance lock of `home` (held while the agent lives).
     _lock: std::fs::File,
 }
@@ -65,8 +118,9 @@ impl Agent {
         );
         let operator = signer.address();
         let mask = crate::outbox::mask_key(signer.to_bytes());
-        let chain = Chain::connect(&cfg, Some(signer)).await?;
+        let mut chain = Chain::connect(&cfg, Some(signer)).await?;
         chain.check_chain_id().await?;
+        chain.bind_net().await?;
         let owner = chain
             .owner_of(operator)
             .await
@@ -77,8 +131,21 @@ impl Agent {
                 "config owner {o} is not the registry owner {owner} of this operator"
             );
         }
+        let reg = chain.registry();
+        let seat = reg.LOCK().call().await?.to::<u128>();
+        let min_stake = reg.MIN_STAKE().call().await?.to::<u128>();
+        let seniority = reg.SENIORITY().call().await?;
+        // bind_net filled panel and payouts; the policy checks use them.
+        let cfg = chain.cfg.clone();
+        let beacons = BeaconSource::http(&cfg.drand.urls, cfg.drand.timeout_secs);
         Ok(Self {
             _lock: lock,
+            beacons,
+            beacon_cache: HashMap::new(),
+            retry_at: HashMap::new(),
+            lock: seat,
+            min_stake,
+            seniority,
             outbox: Outbox::open_masked(&home.join("outbox"), mask)?,
             store: Store::open(home)?,
             home: home.to_path_buf(),
@@ -102,6 +169,7 @@ impl Agent {
             match self.tick().await {
                 Ok(r) => tracing::info!(
                     found = r.found.len(),
+                    drawn = r.drawn.len(),
                     committed = r.committed.len(),
                     revealed = r.revealed.len(),
                     finalized = r.finalized.len(),
@@ -165,7 +233,16 @@ impl Agent {
             tracing::warn!("feed: {e:#}");
         }
 
-        // 3. Each market: a new vote, finalize, claim. Each has a time limit.
+        // The registry is frozen while a draw of this slot is due: claims, strikes
+        // and sync wait until the window ends.
+        let frozen = self.chain.frozen().await.unwrap_or(true);
+        if self.cfg.auto_sync
+            && !frozen
+            && let Err(e) = self.sync_owner(&mut rep).await
+        {
+            tracing::warn!("sync: {e:#}");
+        }
+
         let markets: Vec<Address> = self
             .store
             .state
@@ -174,9 +251,23 @@ impl Agent {
             .filter(|(_, m)| !m.done)
             .map(|(a, _)| *a)
             .collect();
+
+        // 3. Due draws of all markets first: a draw window is 10 minutes, and a
+        // slow model run on one market must not make another market miss it.
+        for &m in &markets {
+            match tokio::time::timeout(STEP_TIMEOUT, self.draw_step(m, &mut rep)).await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => tracing::warn!(market = %m, "draw: {e:#}"),
+                Err(_) => {
+                    tracing::warn!(market = %m, "draw step took longer than {STEP_TIMEOUT:?}")
+                }
+            }
+        }
+
+        // 4. Each market: a new vote, finalize, claim. Each has a time limit.
         let limit = STEP_TIMEOUT + Duration::from_secs(5 * self.cfg.runner.timeout_secs.max(10));
         for m in markets {
-            match tokio::time::timeout(limit, self.market(m, latest, &mut rep)).await {
+            match tokio::time::timeout(limit, self.market(m, latest, frozen, &mut rep)).await {
                 Ok(Ok(())) => {}
                 Ok(Err(e)) => {
                     tracing::warn!(market = %m, "{e:#}");
@@ -206,6 +297,7 @@ impl Agent {
                 block: o.block,
                 done: false,
                 skipped: Default::default(),
+                no_shows_done: Default::default(),
             });
     }
 
@@ -331,15 +423,39 @@ impl Agent {
         Ok(())
     }
 
-    async fn market(&mut self, m: Address, latest: u64, rep: &mut Report) -> Result<()> {
-        let now = self.chain.chain_time().await?;
+    /// Draws the panel of one market if its draw is due.
+    async fn draw_step(&mut self, m: Address, rep: &mut Report) -> Result<()> {
         let nm = self.chain.net_market(m).await?;
+        if !nm.voting() || nm.drawn() || nm.draw_at == 0 {
+            return Ok(());
+        }
+        let now = self.chain.chain_time().await?;
+        self.maybe_draw(m, &nm, now, rep).await?;
+        Ok(())
+    }
+
+    async fn market(
+        &mut self,
+        m: Address,
+        latest: u64,
+        frozen: bool,
+        rep: &mut Report,
+    ) -> Result<()> {
+        let mut now = self.chain.chain_time().await?;
+        let mut nm = self.chain.net_market(m).await?;
+
+        // 1. Draw the panel if its draw is due (any agent may relay the beacon).
+        // The commit phase starts at the draw block.
+        if self.maybe_draw(m, &nm, now, rep).await? {
+            now = self.chain.chain_time().await?;
+            nm = self.chain.net_market(m).await?;
+        }
         let st = self.chain.market_state(m).await?;
         let vote = self.chain.vote_of(m, self.owner).await?;
         let settled = self.chain.is_settled(m).await?;
         let can_commit = Self::can_commit(&nm, st.phase, settled);
 
-        // 2. A new vote in this round?
+        // 2. A new vote in this round? Only an owner with seats may commit.
         if can_commit && nm.commit_open(now) && self.outbox.get(m, nm.round)?.is_none() {
             let meta = self
                 .store
@@ -348,17 +464,48 @@ impl Agent {
                 .get(&m)
                 .cloned()
                 .context("unknown market")?;
-            if !meta.skipped.contains_key(&nm.round) {
+            let key = (m, nm.round);
+            let due = self.retry_at.get(&key).is_none_or(|(_, t)| now >= *t);
+            if !meta.skipped.contains_key(&nm.round) && due {
                 match self
                     .new_vote(m, &meta, &nm, &vote, st.deadline, now, latest)
                     .await?
                 {
-                    Ok(()) => rep.committed.push((m, nm.round)),
-                    Err(why) => {
-                        tracing::info!(market = %m, round = nm.round, "skip: {why}");
-                        rep.skipped.push((m, why.clone()));
-                        if let Some(x) = self.store.state.markets.get_mut(&m) {
-                            x.skipped.insert(nm.round, why);
+                    Ok(()) => {
+                        self.retry_at.remove(&key);
+                        rep.committed.push((m, nm.round));
+                    }
+                    Err(skip) => {
+                        let why = skip.why;
+                        if vote.seated_in(nm.round) && skip.retry {
+                            // It can pass: try again later in the commit phase.
+                            let e = self.retry_at.entry(key).or_insert((0, 0));
+                            let wait = retry_wait(e.0);
+                            e.0 += 1;
+                            e.1 = now + wait;
+                            tracing::warn!(
+                                market = %m,
+                                round = nm.round,
+                                seats = vote.drawn,
+                                "seated, not committed yet: {why}; next try in {wait} s"
+                            );
+                            rep.skipped.push((m, why));
+                        } else {
+                            if vote.seated_in(nm.round) {
+                                tracing::warn!(
+                                    market = %m,
+                                    round = nm.round,
+                                    seats = vote.drawn,
+                                    "seated but skipped: {why}; no commit in this round gives a no-show strike"
+                                );
+                            } else {
+                                tracing::info!(market = %m, round = nm.round, "skip: {why}");
+                            }
+                            self.retry_at.remove(&key);
+                            rep.skipped.push((m, why.clone()));
+                            if let Some(x) = self.store.state.markets.get_mut(&m) {
+                                x.skipped.insert(nm.round, why);
+                            }
                         }
                     }
                 }
@@ -379,22 +526,32 @@ impl Agent {
                     .await?;
                 self.store.state.usage = u;
                 rep.finalized.push(m);
+                nm = self.chain.net_market(m).await?;
             }
         }
 
-        // 4. Claim after the market is final.
+        // 4. Optional: strikes for seated owners that did not commit.
+        if self.cfg.strike_no_shows
+            && !frozen
+            && let Err(e) = self.no_shows(m, &nm, now, rep).await
+        {
+            tracing::warn!(market = %m, "noShow: {e:#}");
+        }
+
+        // 5. Claim after the market is final (on SeerNetPayouts).
         if settled && (!nm.voting() || nm.round_over(now)) {
-            if vote.flags & F_LOCKED != 0 && self.cfg.auto_claim {
-                let call = SeerNetVotes::claimCall {
+            let pos = self.position(m).await?;
+            let open = pos & P_SEATED != 0 && pos & P_CLAIMED == 0;
+            if open && self.cfg.auto_claim && !frozen {
+                let call = SeerNetPayouts::claimCall {
                     market: m,
                     owner: self.owner,
                 };
-                match self.chain.simulate(self.cfg.votes, &call).await {
+                let to = self.payouts_addr();
+                match self.chain.simulate(to, &call).await {
                     Ok(()) => {
                         let mut u = self.store.state.usage.for_day(day(now));
-                        self.chain
-                            .send(&self.policy, &mut u, self.cfg.votes, call)
-                            .await?;
+                        self.chain.send(&self.policy, &mut u, to, call).await?;
                         self.store.state.usage = u;
                         rep.claimed.push(m);
                         for mut e in self.outbox.of_market(m)? {
@@ -406,18 +563,193 @@ impl Agent {
                     }
                     Err(e) => tracing::debug!(market = %m, "claim not ready: {e:#}"),
                 }
-            } else if vote.flags & F_LOCKED == 0
-                && let Some(x) = self.store.state.markets.get_mut(&m)
-            {
-                // Nothing locked here. A winner can still take a share of later
-                // money with `seer-agent claim --market`.
+            } else if !open && let Some(x) = self.store.state.markets.get_mut(&m) {
+                // Never seated, or claimed. A winner can still take a share of
+                // later money with `seer-agent claim --market`.
                 x.done = true;
             }
         }
         Ok(())
     }
 
-    /// Runs the pipeline and commits. Ok(Err(reason)) means skip.
+    fn payouts_addr(&self) -> Address {
+        self.chain.cfg.payouts.unwrap_or_default()
+    }
+
+    /// The owner's position flags on a market (SeerNetPayouts P_*).
+    async fn position(&self, m: Address) -> Result<u8> {
+        let p = chain::retry("positionOf", 6, || async {
+            Ok(self
+                .chain
+                .payouts()
+                .positionOf(m, self.owner)
+                .call()
+                .await?)
+        })
+        .await?;
+        Ok(p.flags)
+    }
+
+    /// This agent's wait after the beacon time before it relays a draw: a fixed
+    /// part of draw_spread_secs from the operator key and the market, so agents
+    /// do not all send at once. It always leaves 3 minutes of the window.
+    pub fn draw_offset(&self, m: Address, nm: &NetMarket) -> u64 {
+        let spread = self.cfg.draw_spread_secs;
+        if spread == 0 {
+            return 0;
+        }
+        let h = keccak256([self.operator.as_slice(), m.as_slice()].concat());
+        let x = u64::from_be_bytes(h[..8].try_into().expect("8 bytes")) % (spread + 1);
+        let bt = self
+            .chain
+            .clock
+            .time_of(self.chain.clock.round_of(nm.draw_at));
+        x.min(nm.draw_ends().saturating_sub(bt).saturating_sub(180))
+    }
+
+    /// Draws the panel of the current round when its draw window is open. Returns
+    /// true if this agent sent the draw.
+    async fn maybe_draw(
+        &mut self,
+        m: Address,
+        nm: &NetMarket,
+        now: u64,
+        rep: &mut Report,
+    ) -> Result<bool> {
+        if !self.cfg.relay_draws || !nm.voting() || nm.drawn() || nm.draw_at == 0 {
+            return Ok(false);
+        }
+        let br = self.chain.clock.round_of(nm.draw_at);
+        let bt = self.chain.clock.time_of(br);
+        if now < bt + self.draw_offset(m, nm) || now >= nm.draw_ends() {
+            return Ok(false);
+        }
+        self.relay_draw(m, br, now, rep)
+            .await
+            .map(|_| true)
+            .or_else(|e| {
+                // Another agent may have drawn first, or an IMD answer came first.
+                tracing::info!(market = %m, round = nm.round, "draw not sent: {e:#}");
+                Ok(false)
+            })
+    }
+
+    /// Sends votes.draw(market, sig) for beacon round `br` (see `send_draw`).
+    pub async fn relay_draw(
+        &mut self,
+        m: Address,
+        br: u64,
+        now: u64,
+        rep: &mut Report,
+    ) -> Result<B256> {
+        let mut u = self.store.state.usage.for_day(day(now));
+        let r = send_draw(
+            &self.chain,
+            &self.policy,
+            &mut u,
+            &self.beacons,
+            &mut self.beacon_cache,
+            self.cfg.votes,
+            m,
+            br,
+        )
+        .await;
+        self.store.state.usage = u;
+        let tx = r?;
+        rep.drawn.push(m);
+        Ok(tx)
+    }
+
+    /// Sends noShow for each seated owner of a counted round that did not commit.
+    async fn no_shows(
+        &mut self,
+        m: Address,
+        nm: &NetMarket,
+        now: u64,
+        rep: &mut Report,
+    ) -> Result<()> {
+        for r in 0..=nm.round {
+            let done = self
+                .store
+                .state
+                .markets
+                .get(&m)
+                .is_some_and(|x| x.no_shows_done.contains(&r));
+            // A round counts once it is over (finalize), or a running re-vote
+            // after its commit phase. The contract decides; this only saves calls.
+            let cur_ok = r < nm.round
+                || !nm.voting()
+                || (nm.revote == 1 && nm.drawn() && now >= nm.round_start + chain::COMMIT_PHASE);
+            if done || !cur_ok {
+                continue;
+            }
+            let (members, _) = self.chain.panel_of(m, r).await?;
+            let mut all = true;
+            for o in members {
+                if o == self.owner {
+                    continue;
+                }
+                let v = self.chain.vote_of(m, o).await?;
+                let bit = 1u8 << r;
+                if !v.seated_in(r) || (v.committed | v.struck) & bit != 0 {
+                    continue;
+                }
+                let call = SeerNetVotes::noShowCall {
+                    market: m,
+                    owner: o,
+                    round: r,
+                };
+                if self.chain.simulate(self.cfg.votes, &call).await.is_err() {
+                    all = false;
+                    continue;
+                }
+                let mut u = self.store.state.usage.for_day(day(now));
+                let sent = self
+                    .chain
+                    .send(&self.policy, &mut u, self.cfg.votes, call)
+                    .await;
+                self.store.state.usage = u;
+                match sent {
+                    Ok(_) => rep.no_shows.push((m, o, r)),
+                    Err(e) => {
+                        all = false;
+                        tracing::warn!(market = %m, owner = %o, round = r, "noShow: {e:#}");
+                    }
+                }
+            }
+            if all && let Some(x) = self.store.state.markets.get_mut(&m) {
+                x.no_shows_done.insert(r);
+            }
+        }
+        Ok(())
+    }
+
+    /// registry.sync(owner) when the owner's cool-off ended and the stake tree
+    /// does not have its weight yet.
+    async fn sync_owner(&mut self, rep: &mut Report) -> Result<()> {
+        let now = self.chain.chain_time().await?;
+        let a = self.chain.agent_rec(self.owner).await?;
+        if !a.needs_sync(self.min_stake, self.seniority, now) {
+            return Ok(());
+        }
+        let call = SeerAgentRegistry::syncCall { owner: self.owner };
+        self.chain
+            .simulate(self.cfg.registry, &call)
+            .await
+            .context("sync simulation")?;
+        let mut u = self.store.state.usage.for_day(day(now));
+        let r = self
+            .chain
+            .send(&self.policy, &mut u, self.cfg.registry, call)
+            .await;
+        self.store.state.usage = u;
+        r?;
+        tracing::info!(owner = %self.owner, "synced: back in the stake tree");
+        rep.synced = true;
+        Ok(())
+    }
+
+    /// Runs the pipeline and commits. Ok(Err(skip)) means no commit now.
     #[allow(clippy::too_many_arguments)]
     async fn new_vote(
         &mut self,
@@ -428,34 +760,29 @@ impl Agent {
         deadline: u64,
         now: u64,
         latest: u64,
-    ) -> Result<std::result::Result<(), String>> {
+    ) -> Result<std::result::Result<(), Skip>> {
+        if !vote.seated_in(nm.round) {
+            return Ok(Err(Skip::last(format!(
+                "not seated in round {} ({} seats, {} agents drawn)",
+                nm.round, nm.filled, nm.agents_drawn
+            ))));
+        }
         let left = (nm.round_start + chain::COMMIT_PHASE).saturating_sub(now);
         if left < self.cfg.min_commit_left_secs {
-            return Ok(Err(format!("only {left} s left in the commit phase")));
+            return Ok(Err(Skip::last(format!(
+                "only {left} s left in the commit phase"
+            ))));
         }
         if vote.flags & F_SLASHED != 0 {
-            return Ok(Err("barred from this market (leak)".into()));
+            return Ok(Err(Skip::last("barred from this market (leak)")));
         }
         if vote.flags & F_COMMITTED != 0 && vote.flags & F_REVEALED == 0 && vote.round < nm.round {
-            return Ok(Err("missed a reveal on this market".into()));
-        }
-        if vote.flags & F_LOCKED == 0 {
-            let ok = self
-                .chain
-                .registry()
-                .eligible(self.owner, deadline)
-                .call()
-                .await?;
-            if !ok {
-                return Ok(Err(
-                    "owner is not eligible (stake, lock room, seniority, cool-off or exit)".into(),
-                ));
-            }
+            return Ok(Err(Skip::last("missed a reveal on this market")));
         }
         if keccak256(&meta.question) != nm.question_hash {
-            return Ok(Err(
-                "question bytes do not match the market's question hash".into(),
-            ));
+            return Ok(Err(Skip::last(
+                "question bytes do not match the market's question hash",
+            )));
         }
         let text = String::from_utf8_lossy(&meta.question).into_owned();
         let usage = self.store.state.usage.for_day(day(now));
@@ -463,12 +790,19 @@ impl Agent {
             &MarketFacts {
                 market: m,
                 question: &text,
-                bounty: nm.bounty,
+                bounty: meta.bounty,
             },
             usage,
         );
         if !why.is_empty() {
-            return Ok(Err(format!("policy: {}", why.join("; "))));
+            // Only the daily vote cap passes by itself (at the next UTC day).
+            let cap = why.iter().all(|w| w.starts_with("max_votes_per_day"));
+            let text = format!("policy: {}", why.join("; "));
+            return Ok(Err(if cap {
+                Skip::again(text)
+            } else {
+                Skip::last(text)
+            }));
         }
 
         let q = Question {
@@ -489,7 +823,9 @@ impl Agent {
         };
         let a = match pipeline::decide(&self.runner, &q, &settings).await {
             Decision::Vote(a) => a,
-            Decision::Skip(why) => return Ok(Err(why)),
+            // A model, runner or network error, or an unsure answer: another run
+            // can give a vote.
+            Decision::Skip(why) => return Ok(Err(Skip::again(why))),
         };
 
         // Hash each cited page ourselves. Drop the ones we cannot get. The URLs come
@@ -525,11 +861,11 @@ impl Agent {
         if (a.outcome == YES || a.outcome == NO)
             && citations.len() < self.cfg.pipeline.min_citations
         {
-            return Ok(Err(format!(
+            return Ok(Err(Skip::again(format!(
                 "{} citations could be fetched, {} needed",
                 citations.len(),
                 self.cfg.pipeline.min_citations
-            )));
+            ))));
         }
 
         let ev = Evidence {
@@ -708,40 +1044,161 @@ impl Agent {
             .unwrap_or_default())
     }
 
-    /// Claims on one market, or on every known market with a lock.
+    /// Claims on one market, or on every known market with a lock. Each line
+    /// gives the result, the seats and the pay.
     pub async fn claim(&mut self, only: Option<Address>) -> Result<Vec<(Address, String)>> {
         let mut out = Vec::new();
         let list: Vec<Address> = match only {
             Some(m) => vec![m],
             None => self.store.state.markets.keys().copied().collect(),
         };
+        let to = self.payouts_addr();
         for m in list {
-            let call = SeerNetVotes::claimCall {
+            let call = SeerNetPayouts::claimCall {
                 market: m,
                 owner: self.owner,
             };
-            match self.chain.simulate(self.cfg.votes, &call).await {
+            match self.chain.simulate(to, &call).await {
                 Ok(()) => {
                     let now = self.chain.chain_time().await?;
                     let mut u = self.store.state.usage.for_day(day(now));
-                    let tx = self
-                        .chain
-                        .send(&self.policy, &mut u, self.cfg.votes, call)
-                        .await;
+                    let tx = self.chain.send(&self.policy, &mut u, to, call).await;
                     self.store.state.usage = u;
                     self.store.save()?;
                     out.push((
                         m,
                         match tx {
-                            Ok(h) => format!("claimed in {h}"),
+                            Ok(h) => match self.claimed_line(h).await {
+                                Ok(s) => format!("{s} (tx {h})"),
+                                Err(_) => format!("claimed in {h}"),
+                            },
                             Err(e) => format!("error: {e:#}"),
                         },
                     ));
                 }
-                Err(e) => out.push((m, format!("nothing to claim now ({})", short(&e)))),
+                Err(e) => {
+                    let why = if self.chain.frozen().await.unwrap_or(false) {
+                        "the registry is frozen for a draw: try again after the draw window".into()
+                    } else {
+                        short(&e)
+                    };
+                    out.push((m, format!("nothing to claim now ({why})")))
+                }
             }
         }
         Ok(out)
+    }
+
+    /// "result, seats, pay" from the Claimed log of a claim transaction.
+    async fn claimed_line(&self, tx: B256) -> Result<String> {
+        use alloy::providers::Provider;
+        let r = self
+            .chain
+            .provider
+            .get_transaction_receipt(tx)
+            .await?
+            .context("no receipt")?;
+        for l in r.inner.logs() {
+            if let Ok(d) = l.log_decode::<SeerNetPayouts::Claimed>() {
+                let c = d.inner.data;
+                return Ok(format!(
+                    "{}, {} seats, paid {}",
+                    result_name(c.result),
+                    c.seats,
+                    crate::util::fmt_units6(c.paid.to::<u128>())
+                ));
+            }
+        }
+        anyhow::bail!("no Claimed log")
+    }
+}
+
+/// A beacon signature for round `br` that the panel accepts: each relay's answer
+/// is checked with an eth_call of panel.verifyBeacon (the on-chain BLS check, no
+/// transaction). A relay that gives a bad signature is passed over, and the next
+/// relay is asked.
+pub async fn verified_beacon(chain: &Chain, beacons: &BeaconSource, br: u64) -> Result<Vec<u8>> {
+    let mut start = 0;
+    let mut bad = Vec::new();
+    loop {
+        let (sig, i) = match beacons.sig_from(br, start).await {
+            Ok(x) => x,
+            Err(e) if bad.is_empty() => return Err(e),
+            Err(e) => anyhow::bail!("{e:#}; bad signatures: {}", bad.join("; ")),
+        };
+        match chain
+            .panel()
+            .verifyBeacon(br, Bytes::from(sig.clone()))
+            .call()
+            .await
+        {
+            Ok(_) => return Ok(sig),
+            Err(e) => {
+                tracing::warn!(
+                    beacon_round = br,
+                    relay = i,
+                    "beacon refused by the panel: {e}"
+                );
+                bad.push(format!("relay {i}: {e}"));
+                start = i + 1;
+            }
+        }
+    }
+}
+
+/// Sends votes.draw(market, sig) for beacon round `br`. The signature is empty
+/// when the panel has this beacon already (another market of the slot). Only a
+/// signature that the panel accepted goes in `cache`. It needs no agent home, so
+/// the `draw` command can run while the service runs.
+#[allow(clippy::too_many_arguments)]
+pub async fn send_draw(
+    chain: &Chain,
+    policy: &Policy,
+    usage: &mut Usage,
+    beacons: &BeaconSource,
+    cache: &mut HashMap<u64, Vec<u8>>,
+    votes: Address,
+    m: Address,
+    br: u64,
+) -> Result<B256> {
+    let have = chain::retry("panel.beacon", 6, || async {
+        Ok(chain.panel().beacon(br).call().await?)
+    })
+    .await?;
+    let sig = if have != B256::ZERO {
+        Bytes::new()
+    } else if let Some(s) = cache.get(&br) {
+        Bytes::from(s.clone())
+    } else {
+        let s = verified_beacon(chain, beacons, br).await?;
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(br, s.clone());
+        Bytes::from(s)
+    };
+    let call = SeerNetVotes::drawCall { market: m, sig };
+    chain
+        .simulate(votes, &call)
+        .await
+        .context("draw simulation")?;
+    let tx = chain.send(policy, usage, votes, call).await?;
+    tracing::info!(market = %m, beacon_round = br, %tx, "panel drawn");
+    Ok(tx)
+}
+
+/// Name of a claim result code (SeerNetVotes C_*).
+pub fn result_name(r: u8) -> &'static str {
+    match r {
+        0 => "payout",
+        1 => "win",
+        2 => "wrong",
+        3 => "missed reveal",
+        4 => "neutral",
+        5 => "reversed",
+        6 => "leak",
+        7 => "no-show",
+        _ => "unknown",
     }
 }
 

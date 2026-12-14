@@ -8,9 +8,14 @@ import {IAdjudicator} from "src/interfaces/IAdjudicator.sol";
 import {ITruthMarket} from "src/interfaces/ITruthMarket.sol";
 import {SeerIMDAdjudicatorV4} from "src/adjudicators/SeerIMDAdjudicatorV4.sol";
 import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
+import {SeerNetLens} from "src/net/SeerNetLens.sol";
+import {SeerNetPayouts} from "src/net/SeerNetPayouts.sol";
+import {ISeerNetPayouts} from "src/net/ISeerNetPayouts.sol";
+import {MockPanel} from "test/net/Mocks.sol";
 
-/// @notice net-2 and net-3: open, clarifications, commit-reveal, leak, tally, the
-///         V4 IMD path as backup and override, claims, reclaim and the reads.
+/// @notice net-2 and net-3 with seats: open, clarifications, the draw, commit-reveal,
+///         leak, the seat tally, the V4 IMD path as backup and override, claims,
+///         reclaim and the reads. Each voter holds SEATS (2) seats (NetBase).
 contract SeerNetAdjudicatorTest is NetBase {
     // ─── identity and setup ────────────────────────────────────────
 
@@ -19,10 +24,42 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(adj.version(), 1);
         assertEq(address(votes.adjudicator()), address(adj));
         assertEq(address(votes.registry()), address(reg));
-        assertEq(address(votes.token()), address(usdg));
+        assertEq(address(votes.panel()), address(panel));
+        assertEq(address(votes.payouts()), address(payouts));
+        assertEq(address(adj.panel()), address(panel));
+        assertEq(address(adj.payouts()), address(payouts));
+        assertEq(address(payouts.token()), address(usdg));
+        assertEq(address(payouts.votes()), address(votes));
+        assertEq(address(payouts.adjudicator()), address(adj));
         assertEq(votes.LOCK(), LOCK);
-        assertTrue(reg.slasher(address(votes)));
+        assertEq(votes.K(), 7);
+        assertEq(votes.REVOTE_K(), 15);
+        assertEq(votes.MIN_SEATS(), 5);
+        assertEq(votes.MIN_RESEATS(), 11);
+        assertEq(votes.PANEL_LAG(), 70 minutes);
+        assertTrue(reg.slasher(address(payouts)));
+        assertFalse(reg.slasher(address(votes)));
+        assertEq(reg.panel(), address(panel));
         assertEq(adj.bellOn(m), false);
+    }
+
+    /// Each bind is one time and checks its partner.
+    function test_binds() public {
+        vm.expectRevert(ISeerNetPayouts.AlreadyBound.selector);
+        payouts.bindVotes(address(votes));
+        SeerNetPayouts p2 = new SeerNetPayouts(reg);
+        vm.prank(STRANGER);
+        vm.expectRevert(ISeerNetPayouts.NotDeployer.selector);
+        p2.bindVotes(address(votes));
+        vm.expectRevert(ISeerNet.BadConfig.selector); // votes uses another payouts
+        p2.bindVotes(address(votes));
+        vm.expectRevert(ISeerAgentRegistry.AlreadyBound.selector);
+        reg.bindSlashers(new address[](1), address(panel));
+        // Only the bound votes may call the payouts.
+        vm.expectRevert(ISeerNet.NotVotes.selector);
+        payouts.strike(agents[0]);
+        vm.expectRevert(ISeerNet.NotPayouts.selector);
+        votes.judge(m, agents[0], 1);
     }
 
     function test_onlyVotesAttests() public {
@@ -37,13 +74,26 @@ contract SeerNetAdjudicatorTest is NetBase {
         ISeerNet.NetMarket memory n = votes.netMarket(m);
         assertEq(n.state, uint8(ISeerNet.NetState.VOTING));
         assertEq(n.creator, CREATOR);
-        assertEq(n.bounty, BOUNTY);
-        assertEq(n.collected, BOUNTY);
-        assertEq(n.roundStart, DEADLINE);
+        assertEq(payouts.moneyOf(m).bounty, BOUNTY);
+        assertEq(payouts.moneyOf(m).collected, BOUNTY);
+        assertEq(n.roundStart, 0);
+        assertEq(n.drawAt, DEADLINE); // DEADLINE is a whole hour
+        assertEq(n.drawnAt, 0);
+        assertEq(n.k, 7);
         assertEq(n.resolveAfter, DEADLINE);
         assertEq(n.questionHash, keccak256(bytes(SQF)));
         assertEq(n.resolutionSpecHash, SPEC);
-        assertEq(usdg.balanceOf(address(votes)), BOUNTY);
+        assertEq(usdg.balanceOf(address(payouts)), BOUNTY);
+        assertEq(usdg.balanceOf(address(votes)), 0);
+        assertEq(panel.pending(DEADLINE), 1);
+    }
+
+    /// The first draw is at the first whole hour at or after resolveAfter.
+    function test_open_drawAtNextSlot() public {
+        vm.prank(CREATOR);
+        votes.openNet(m, _cfg(DEADLINE + 90 minutes, 0), 0, "");
+        assertEq(votes.netMarket(m).drawAt, DEADLINE + 2 hours);
+        assertEq(panel.pending(DEADLINE + 2 hours), 1);
     }
 
     function test_open_zeroBounty() public {
@@ -160,24 +210,32 @@ contract SeerNetAdjudicatorTest is NetBase {
     function test_commit_phaseEdges() public {
         _open(BOUNTY);
         bytes32 h = votes.commitHashOf(agents[0], m, YES, EV, _salt(agents[0]));
-        vm.warp(DEADLINE - 1);
+        // Not drawn yet: no commit.
+        vm.warp(DEADLINE + 60);
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.WrongPhase.selector);
         votes.commitVote(m, h);
-        vm.warp(DEADLINE + COMMIT);
+        _drawFor(_first(3));
+        // The lock is taken at the draw: seats * LOCK.
+        assertEq(_free(agents[0]), STAKE - 2 * LOCK);
+        assertEq(reg.lockedBy(address(payouts), agents[0]), 2 * LOCK);
+        assertEq(payouts.positionOf(m, agents[0]).held, 2 * LOCK);
+        uint64 start = votes.netMarket(m).roundStart;
+        assertEq(start, DEADLINE + 60);
+        vm.warp(start + COMMIT);
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.WrongPhase.selector);
         votes.commitVote(m, h);
-        vm.warp(DEADLINE + COMMIT - 1);
+        vm.warp(start + COMMIT - 1);
         vm.prank(agents[0]);
         votes.commitVote(m, h);
-        assertEq(_free(agents[0]), MIN - LOCK);
-        assertEq(reg.lockedBy(address(votes), agents[0]), LOCK);
+        assertEq(votes.voteOf(m, agents[0]).seats, 2);
+        assertEq(_free(agents[0]), STAKE - 2 * LOCK);
     }
 
     function test_commit_duplicateAndZero() public {
         _open(BOUNTY);
-        vm.warp(DEADLINE);
+        _drawFor(_first(3));
         _commit(agents[0], YES);
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.AlreadyCommitted.selector);
@@ -188,35 +246,23 @@ contract SeerNetAdjudicatorTest is NetBase {
     }
 
     function test_commit_notOpenedMarket() public {
-        vm.warp(DEADLINE);
+        vm.warp(DEADLINE + 60);
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.WrongPhase.selector);
         votes.commitVote(m, keccak256("x"));
     }
 
-    function test_commit_ineligible() public {
+    /// Only a seated owner commits. The panel decides who sits (seniority, exit,
+    /// cool-off and free stake are SeerNetPanel's checks; see SeerNetPanel.t.sol).
+    function test_commit_needsSeat() public {
         _open(BOUNTY);
-        // joins too late for seniority (1 day before the deadline)
-        address late = makeAddr("late");
-        vm.warp(DEADLINE - 1 hours);
-        _mint(late, MIN);
-        vm.startPrank(late);
-        usdg.approve(address(reg), type(uint256).max);
-        reg.join(MIN, 0, "");
-        vm.stopPrank();
-        vm.warp(DEADLINE);
-        vm.prank(late);
-        vm.expectRevert(ISeerNet.NotEligible.selector);
+        _drawFor(_first(3));
+        vm.prank(agents[4]);
+        vm.expectRevert(ISeerNet.NotSeated.selector);
         votes.commitVote(m, keccak256("x"));
         // not an agent at all
         vm.prank(STRANGER);
         vm.expectRevert(ISeerAgentRegistry.NotAgent.selector);
-        votes.commitVote(m, keccak256("x"));
-        // exiting
-        vm.prank(agents[0]);
-        reg.requestExit();
-        vm.prank(agents[0]);
-        vm.expectRevert(ISeerNet.NotEligible.selector);
         votes.commitVote(m, keccak256("x"));
     }
 
@@ -228,14 +274,14 @@ contract SeerNetAdjudicatorTest is NetBase {
         vm.prank(op);
         reg.acceptOperator(agents[0]);
         _open(BOUNTY);
-        vm.warp(DEADLINE);
+        _drawFor(_first(3));
         bytes32 h = votes.commitHashOf(agents[0], m, YES, EV, bytes32("s"));
         vm.prank(op);
         votes.commitVote(m, h);
         assertEq(votes.voteOf(m, agents[0]).commitHash, h);
-        assertEq(reg.lockedBy(address(votes), agents[0]), LOCK);
+        assertEq(reg.lockedBy(address(payouts), agents[0]), 2 * LOCK);
         // the owner itself may reveal
-        vm.warp(DEADLINE + COMMIT);
+        vm.warp(votes.netMarket(m).roundStart + COMMIT);
         vm.prank(agents[0]);
         votes.revealVote(m, YES, EV, bytes32("s"), "");
         assertEq(votes.voteOf(m, agents[0]).outcome, YES);
@@ -244,7 +290,7 @@ contract SeerNetAdjudicatorTest is NetBase {
     /// No commit once an IMD answer is attested (phase not ACTIVE).
     function test_commit_closedAfterImd() public {
         _open(BOUNTY);
-        vm.warp(DEADLINE + 60);
+        _drawFor(_first(3));
         _imd(CREATOR, "c-1", 1);
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.WrongPhase.selector);
@@ -255,13 +301,13 @@ contract SeerNetAdjudicatorTest is NetBase {
 
     function test_reveal_rules() public {
         _open(BOUNTY);
-        vm.warp(DEADLINE);
+        _drawFor(_first(3));
         _commit(agents[0], YES);
         // too early
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.WrongPhase.selector);
         votes.revealVote(m, YES, EV, _salt(agents[0]), "");
-        vm.warp(DEADLINE + COMMIT);
+        vm.warp(votes.netMarket(m).roundStart + COMMIT);
         // wrong salt, wrong outcome, wrong evidence
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.BadReveal.selector);
@@ -290,13 +336,18 @@ contract SeerNetAdjudicatorTest is NetBase {
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.NoCommit.selector);
         votes.revealVote(m, YES, EV, _salt(agents[0]), "");
+        // the tally counts seats
+        ISeerNet.NetMarket memory n = votes.netMarket(m);
+        assertEq(n.tally[YES], 2);
+        assertEq(n.revealed, 2);
+        assertEq(n.revealers, 1);
     }
 
     function test_reveal_lateFails() public {
         _open(BOUNTY);
-        vm.warp(DEADLINE);
+        _drawFor(_first(3));
         _commit(agents[1], YES);
-        vm.warp(DEADLINE + COMMIT + REVEAL);
+        vm.warp(votes.netMarket(m).roundStart + COMMIT + REVEAL);
         vm.prank(agents[1]);
         vm.expectRevert(ISeerNet.WrongPhase.selector);
         votes.revealVote(m, YES, EV, _salt(agents[1]), "");
@@ -362,15 +413,94 @@ contract SeerNetAdjudicatorTest is NetBase {
 
     function test_finalize_tooEarlyCall() public {
         _open(BOUNTY);
-        vm.warp(DEADLINE + COMMIT + REVEAL - 1);
+        vm.warp(DEADLINE + 599); // the draw window is still open
+        vm.expectRevert(ISeerNet.WrongPhase.selector);
+        votes.finalize(m);
+        _drawFor(_first(3));
+        vm.warp(votes.netMarket(m).roundStart + COMMIT + REVEAL - 1);
         vm.expectRevert(ISeerNet.WrongPhase.selector);
         votes.finalize(m);
     }
 
-    /// Below quorum (2 reveals): no network answer, the market stays ACTIVE, and the
-    /// V4 IMD path works.
+    /// Nobody draws in the window: no agreement, and the IMD path goes on. There is
+    /// no fallback to one agent, one vote.
+    function test_finalize_missedDraw() public {
+        _open(BOUNTY);
+        vm.warp(DEADLINE + 600);
+        vm.expectRevert(MockPanel.DrawClosed.selector);
+        votes.draw(m, "");
+        vm.expectEmit(address(votes));
+        emit ISeerNet.DrawMissed(m, 0);
+        vm.expectEmit(address(votes));
+        emit ISeerNet.NetNoAgreement(m, 0, 0);
+        votes.finalize(m);
+        assertEq(_state(), uint8(ISeerNet.NetState.NO_AGREEMENT));
+        _imd(CREATOR, "c-1", 1);
+        _settle();
+        // nobody sat: the creator reclaims
+        payouts.reclaimBounty(m);
+        assertEq(usdg.balanceOf(address(payouts)), 0);
+    }
+
+    /// A short draw (fewer than MIN_SEATS) ends the round at the draw: no lock.
+    function test_draw_shortEndsRound() public {
+        _open(BOUNTY);
+        address[] memory who = _first(2);
+        uint8[] memory s = new uint8[](2);
+        (s[0], s[1]) = (2, 2); // 4 < 5
+        _prepDraw(who, s);
+        vm.expectEmit(address(votes));
+        emit ISeerNet.NetNoAgreement(m, 0, 0);
+        votes.draw(m, "");
+        assertEq(_state(), uint8(ISeerNet.NetState.NO_AGREEMENT));
+        assertEq(reg.lockedBy(address(payouts), agents[0]), 0);
+        vm.expectRevert(ISeerNet.AlreadyDrawn.selector);
+        votes.draw(m, "");
+    }
+
+    /// The draw rules: once per round, not before the window (the panel checks
+    /// it), not on a market an IMD answer took first.
+    function test_draw_rules() public {
+        vm.expectRevert(ISeerNet.NotNetMarket.selector);
+        votes.draw(m, "");
+        _open(BOUNTY);
+        vm.warp(DEADLINE + 59);
+        panel.setPanel(_first(3), new uint8[](3));
+        vm.expectRevert(MockPanel.DrawClosed.selector);
+        votes.draw(m, "");
+        vm.warp(DEADLINE + 60);
+        _imd(CREATOR, "c-1", 1);
+        vm.expectRevert(ISeerNet.ImdFirst.selector);
+        votes.draw(m, "");
+    }
+
+    /// The draw writes the round: seats, agents drawn, the commit start.
+    function test_draw_recordsSeats() public {
+        _open(BOUNTY);
+        address[] memory who = _first(3);
+        uint8[] memory s = new uint8[](3);
+        (s[0], s[1], s[2]) = (4, 2, 1);
+        _prepDraw(who, s);
+        vm.expectEmit(address(votes));
+        emit ISeerNet.PanelReady(m, 0, 7, 7, 3);
+        votes.draw(m, "");
+        ISeerNet.NetMarket memory n = votes.netMarket(m);
+        assertEq(n.filled, 7);
+        assertEq(n.agentsDrawn, 3);
+        assertEq(n.drawnAt, block.timestamp);
+        assertEq(n.roundStart, block.timestamp);
+        assertEq(votes.voteOf(m, agents[0]).drawn, 4);
+        assertEq(votes.voteOf(m, agents[0]).seated, 1);
+        assertEq(reg.lockedBy(address(payouts), agents[0]), 4 * LOCK);
+        assertEq(reg.lockedBy(address(payouts), agents[2]), LOCK);
+        assertEq(votes.votersOf(m).length, 3);
+    }
+
+    /// Below the seat quorum (2 voters, 4 seats): no network answer, the market
+    /// stays ACTIVE, and the V4 IMD path works.
     function test_finalize_belowQuorum() public {
         _open(BOUNTY);
+        _drawFor(_first(3));
         _round(_outs(YES, YES, 0));
         votes.finalize(m);
         assertEq(_state(), uint8(ISeerNet.NetState.NO_AGREEMENT));
@@ -391,7 +521,7 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(adj.getPhase(m), 3);
     }
 
-    /// 3 of 5 is below 2/3 (9 < 10); 4 of 5 is above.
+    /// 3 of 5 voters (6 of 10 seats) is below 2/3; 4 of 5 is above.
     function test_finalize_supermajorityEdge() public {
         _open(BOUNTY);
         _round(_outs5(YES, YES, YES, NO, NO));
@@ -409,19 +539,87 @@ contract SeerNetAdjudicatorTest is NetBase {
     /// An IMD answer attested first blocks finalize.
     function test_finalize_imdFirstBlocks() public {
         _open(BOUNTY);
-        vm.warp(DEADLINE);
+        _drawFor(_first(3));
+        uint64 start = votes.netMarket(m).roundStart;
         _commit(agents[0], YES);
         _commit(agents[1], YES);
         _commit(agents[2], YES);
-        vm.warp(DEADLINE + 60);
         _imd(CREATOR, "c-1", 0);
-        vm.warp(DEADLINE + COMMIT);
+        vm.warp(start + COMMIT);
         _reveal(agents[0], YES);
         _reveal(agents[1], YES);
         _reveal(agents[2], YES);
-        vm.warp(DEADLINE + COMMIT + REVEAL);
+        vm.warp(start + COMMIT + REVEAL);
         vm.expectRevert(ISeerNet.ImdFirst.selector);
         votes.finalize(m);
+    }
+
+    /// Distinct revealers: at least min(3, owners drawn). One owner with 5 seats
+    /// cannot answer alone while two others are drawn; alone on the panel, it can.
+    function test_finalize_minDistinctRevealers() public {
+        _open(BOUNTY);
+        address m2 = _market();
+        vm.prank(CREATOR);
+        votes.openNet(m2, _cfg(0, 0), 0, "");
+        address[] memory who = _first(3);
+        uint8[] memory s = new uint8[](3);
+        (s[0], s[1], s[2]) = (5, 1, 1);
+        _drawSeats(who, s);
+        // m2: agent 0 alone, 5 seats (same slot)
+        address keep = m;
+        m = m2;
+        who = _first(1);
+        s = new uint8[](1);
+        s[0] = 5;
+        _drawSeats(who, s);
+        _commit(agents[0], YES);
+        m = keep;
+        _commit(agents[0], YES);
+        vm.warp(votes.netMarket(m).roundStart + COMMIT);
+        _reveal(agents[0], YES);
+        m = m2;
+        _reveal(agents[0], YES);
+        m = keep;
+        vm.warp(votes.netMarket(m).roundStart + COMMIT + REVEAL);
+        votes.finalize(m);
+        assertEq(_state(), uint8(ISeerNet.NetState.NO_AGREEMENT));
+        votes.finalize(m2);
+        assertEq(votes.netMarket(m2).state, uint8(ISeerNet.NetState.ATTESTED));
+    }
+
+    /// Two owners drawn: both must reveal.
+    function test_finalize_twoOwnersBothReveal() public {
+        _open(BOUNTY);
+        address[] memory who = _first(2);
+        uint8[] memory s = new uint8[](2);
+        (s[0], s[1]) = (6, 1);
+        _drawSeats(who, s);
+        _round(_outs(YES, 0, 0));
+        votes.finalize(m);
+        assertEq(_state(), uint8(ISeerNet.NetState.NO_AGREEMENT));
+    }
+
+    /// The seat quorum edge: 5 revealed seats agree, 4 do not (one owner, 3 drawn).
+    function test_finalize_seatQuorumEdge() public {
+        _open(BOUNTY);
+        address m2 = _market();
+        vm.prank(CREATOR);
+        votes.openNet(m2, _cfg(0, 0), 0, "");
+        address[] memory who = _first(3);
+        uint8[] memory s = new uint8[](3);
+        (s[0], s[1], s[2]) = (3, 1, 1);
+        _drawSeats(who, s);
+        // m2, same slot: 4 seats in all, below MIN_SEATS; the draw ends the round.
+        address keep = m;
+        m = m2;
+        (s[0], s[1], s[2]) = (2, 1, 1);
+        _drawSeats(who, s);
+        assertEq(_state(), uint8(ISeerNet.NetState.NO_AGREEMENT));
+        m = keep;
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        assertEq(_state(), uint8(ISeerNet.NetState.ATTESTED));
+        assertEq(votes.netMarket(m).revealed, 5);
     }
 
     // ─── IMD override and veto ─────────────────────────────────────
@@ -509,31 +707,45 @@ contract SeerNetAdjudicatorTest is NetBase {
     function test_tooEarly_reopens() public {
         _openLate();
         uint64 ra = DEADLINE + 2 days;
-        assertEq(votes.netMarket(m).roundStart, ra);
-        vm.warp(ra);
+        assertEq(votes.netMarket(m).drawAt, ra);
+        _drawFor(_first(4));
+        uint64 start = votes.netMarket(m).roundStart;
+        assertEq(start, ra + 60);
         for (uint256 i; i < 3; ++i) _commit(agents[i], TOO_EARLY);
         _commit(agents[3], INVALID);
-        vm.warp(ra + COMMIT);
+        vm.warp(start + COMMIT);
         for (uint256 i; i < 3; ++i) _reveal(agents[i], TOO_EARLY);
-        vm.warp(ra + COMMIT + REVEAL);
+        vm.warp(start + COMMIT + REVEAL);
+        vm.expectEmit(address(votes));
+        emit ISeerNet.NetReopened(m, 1, uint64(start + COMMIT + REVEAL) / 3600 * 3600 + 3600);
         votes.finalize(m);
         ISeerNet.NetMarket memory n = votes.netMarket(m);
         assertEq(n.round, 1);
-        assertEq(n.roundStart, block.timestamp);
+        assertEq(n.base, 1);
+        assertEq(n.drawAt % 3600, 0);
+        assertGt(n.drawAt, block.timestamp);
+        assertEq(n.drawnAt, 0);
         assertEq(n.revealed, 0);
+        assertEq(n.revealers, 0);
         assertEq(n.state, uint8(ISeerNet.NetState.VOTING));
         assertEq(adj.getPhase(m), 1);
-        // agent 3 missed its reveal: barred from the next round
+        assertEq(panel.pending(n.drawAt), 1);
+        _drawFor(_first(4));
+        // agent 3 missed its reveal: canSit is false, so the panel does not seat it
+        assertFalse(votes.canSit(m, agents[3]));
+        assertTrue(votes.canSit(m, agents[0]));
+        assertEq(votes.netMarket(m).agentsDrawn, 3);
         vm.prank(agents[3]);
-        vm.expectRevert(ISeerNet.MissedReveal.selector);
+        vm.expectRevert(ISeerNet.NotSeated.selector);
         votes.commitVote(m, keccak256("x"));
-        // the others vote again with the same lock
+        // the others vote again; the new round's seats add a new lock
         _commit(agents[0], TOO_EARLY);
-        assertEq(reg.lockedBy(address(votes), agents[0]), LOCK);
-        (address[] memory ca,, uint8[] memory rounds) = lens.getCommits(m);
+        assertEq(reg.lockedBy(address(payouts), agents[0]), 4 * LOCK);
+        (address[] memory ca,, uint8[] memory rounds, uint8[] memory seats) = lens.getCommits(m);
         assertEq(ca.length, 4);
         assertEq(rounds[0], 1);
         assertEq(rounds[1], 0);
+        assertEq(seats[0], 2);
     }
 
     /// After MAX_ROUND reopens, a TOO_EARLY supermajority gives INVALID, and only
@@ -550,14 +762,14 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(_state(), uint8(ISeerNet.NetState.ATTESTED));
         assertEq(votes.netMarket(m).netOutcome, INVALID);
         assertEq(adj.getMarketState(m).outcome, 2);
-        assertGe(block.timestamp, ra + 3 * (COMMIT + REVEAL));
+        assertGe(block.timestamp, ra + 3 * (COMMIT + REVEAL) + 2 * 3600);
         // the whole timeline fits before the market timeout
         _settle();
         assertLt(block.timestamp, DEADLINE + BUF);
         assertEq(ITruthMarket(m).winningOutcome(), 2);
         // TOO_EARLY voters: unlocked, no pay, no strike
-        votes.claim(m, agents[0]);
-        assertEq(_free(agents[0]), MIN);
+        payouts.claim(m, agents[0]);
+        assertEq(_free(agents[0]), STAKE);
         assertEq(reg.strikesInWindow(agents[0]), 0);
     }
 
@@ -567,7 +779,11 @@ contract SeerNetAdjudicatorTest is NetBase {
         uint64 ra = DEADLINE + 3 days;
         vm.prank(CREATOR);
         votes.openNet(m, _cfg(ra, BOUNTY), 0, "");
-        assertEq(votes.netMarket(m).roundStart, ra);
+        assertEq(votes.netMarket(m).drawAt, ra);
+        vm.warp(ra - 1);
+        panel.setPanel(_first(3), new uint8[](3));
+        vm.expectRevert(MockPanel.DrawClosed.selector);
+        votes.draw(m, "");
         vm.warp(DEADLINE);
         bytes32 h = votes.commitHashOf(agents[0], m, YES, EV, _salt(agents[0]));
         vm.prank(agents[0]);
@@ -605,27 +821,33 @@ contract SeerNetAdjudicatorTest is NetBase {
         );
         uint256 lim2 = adj.netLimit(mk);
         assertLt(lim2, lim);
-        uint64 bad = uint64(lim2 - (COMMIT + REVEAL));
+        assertEq(lim2 % 3600, 0);
+        // The draw slot, its window and the round must end before the limit.
+        uint64 good = uint64(lim2 - (COMMIT + REVEAL) - 3600);
         vm.prank(CREATOR);
         vm.expectRevert(ISeerNet.BadTimes.selector);
-        votes.openNet(mk, _cfg(bad, 0), 0, "");
+        votes.openNet(mk, _cfg(good + 1, 0), 0, "");
         vm.prank(CREATOR);
-        votes.openNet(mk, _cfg(bad - 1, 0), 0, "");
+        votes.openNet(mk, _cfg(good, 0), 0, "");
     }
 
     // ─── leak ──────────────────────────────────────────────────────
 
     function test_leak_slashesAndPaysReporter() public {
         _open(BOUNTY);
-        vm.warp(DEADLINE);
+        _drawFor(_first(3));
         _commit(agents[0], YES);
+        vm.expectEmit(address(votes));
+        emit ISeerNet.LeakReported(m, agents[0], STRANGER, LOCK);
         vm.prank(STRANGER);
         votes.reportLeak(m, agents[0], YES, EV, _salt(agents[0]));
-        assertEq(usdg.balanceOf(STRANGER), LOCK / 2);
-        assertEq(reg.lockedBy(address(votes), agents[0]), 0);
-        assertEq(_free(agents[0]), MIN - LOCK);
+        // per seat: 2 seats * LOCK slashed, half to the reporter
+        assertEq(usdg.balanceOf(STRANGER), LOCK);
+        assertEq(reg.lockedBy(address(payouts), agents[0]), 0);
+        assertEq(_free(agents[0]), STAKE - 2 * LOCK);
         assertEq(reg.strikesInWindow(agents[0]), 1);
-        assertEq(votes.netMarket(m).collected, BOUNTY + LOCK / 2);
+        assertEq(payouts.moneyOf(m).collected, BOUNTY + LOCK);
+        assertFalse(votes.canSit(m, agents[0]));
         // barred from this market
         vm.prank(agents[0]);
         vm.expectRevert(ISeerNet.Barred.selector);
@@ -636,7 +858,7 @@ contract SeerNetAdjudicatorTest is NetBase {
         vm.expectRevert(ISeerNet.BadReveal.selector);
         votes.reportLeak(m, agents[1], NO, EV, _salt(agents[1]));
         // not after the commit phase
-        vm.warp(DEADLINE + COMMIT);
+        vm.warp(votes.netMarket(m).roundStart + COMMIT);
         vm.prank(STRANGER);
         vm.expectRevert(ISeerNet.WrongPhase.selector);
         votes.reportLeak(m, agents[1], YES, EV, _salt(agents[1]));
@@ -644,47 +866,163 @@ contract SeerNetAdjudicatorTest is NetBase {
 
     // ─── claims ────────────────────────────────────────────────────
 
-    /// Winners share the bounty; the minority is unlocked with a strike and no
-    /// slash; a missed reveal is slashed into the pool; winners take that later.
+    /// Winners share the bounty per seat; the honest minority is unlocked with a
+    /// lost vote, no slash and no strike; a missed reveal is slashed (its seats) into
+    /// the pool with a strike; winners take that later.
     function test_claim_allCases() public {
         _open(BOUNTY);
-        vm.warp(DEADLINE);
+        address[] memory who = new address[](4);
+        (who[0], who[1], who[2], who[3]) = (agents[0], agents[1], agents[2], agents[4]);
+        _drawFor(who);
         _commit(agents[4], YES); // will not reveal
         _round(_outs(YES, YES, NO));
         votes.finalize(m);
         _settle();
 
         vm.expectRevert(ISeerNet.NothingToClaim.selector);
-        votes.claim(m, agents[5]);
+        payouts.claim(m, agents[5]);
 
-        votes.claim(m, agents[0]);
+        vm.expectEmit(address(payouts));
+        emit ISeerNet.Claimed(m, agents[0], BOUNTY / 2, 1, 2);
+        payouts.claim(m, agents[0]);
         assertEq(usdg.balanceOf(agents[0]), BOUNTY / 2);
-        assertEq(_free(agents[0]), MIN);
+        assertEq(_free(agents[0]), STAKE);
         (uint32 v, uint32 w,) = reg.trackRecord(agents[0]);
         assertEq(v, 1);
         assertEq(w, 1);
 
-        votes.claim(m, agents[2]); // minority
+        (, uint8 r2) = votes.resultOf(m, agents[2]);
+        assertEq(r2, 2); // C_WRONG
+        payouts.claim(m, agents[2]); // minority
         assertEq(usdg.balanceOf(agents[2]), 0);
-        assertEq(_free(agents[2]), MIN);
-        assertEq(reg.strikesInWindow(agents[2]), 1);
+        assertEq(_free(agents[2]), STAKE);
+        assertEq(reg.strikesInWindow(agents[2]), 0); // no strike
+        (v, w,) = reg.trackRecord(agents[2]);
+        assertEq(v, 1); // a lost vote
+        assertEq(w, 0);
 
-        votes.claim(m, agents[4]); // missed reveal
-        (uint96 stake4,,,,,,,) = reg.agents(agents[4]);
-        assertEq(stake4, MIN - LOCK);
+        payouts.claim(m, agents[4]); // missed reveal: both seats slashed
+        (uint96 stake4,,,,,,,,) = reg.agents(agents[4]);
+        assertEq(stake4, STAKE - 2 * LOCK);
         assertEq(reg.strikesInWindow(agents[4]), 1);
-        assertEq(votes.netMarket(m).collected, BOUNTY + LOCK);
+        assertEq(payouts.moneyOf(m).collected, BOUNTY + 2 * LOCK);
 
-        votes.claim(m, agents[1]);
-        assertEq(usdg.balanceOf(agents[1]), (BOUNTY + LOCK) / 2);
+        payouts.claim(m, agents[1]);
+        assertEq(usdg.balanceOf(agents[1]), (BOUNTY + 2 * LOCK) / 2);
         // agent 0 takes its share of the slash
-        votes.claim(m, agents[0]);
-        assertEq(usdg.balanceOf(agents[0]), (BOUNTY + LOCK) / 2);
+        payouts.claim(m, agents[0]);
+        assertEq(usdg.balanceOf(agents[0]), (BOUNTY + 2 * LOCK) / 2);
         vm.expectRevert(ISeerNet.NothingToClaim.selector);
-        votes.claim(m, agents[0]);
-        ISeerNet.NetMarket memory n = votes.netMarket(m);
-        assertEq(n.paid, n.collected);
-        assertEq(usdg.balanceOf(address(votes)), 0);
+        payouts.claim(m, agents[0]);
+        SeerNetPayouts.Money memory mo = payouts.moneyOf(m);
+        assertEq(mo.paid, mo.collected);
+        assertEq(usdg.balanceOf(address(payouts)), 0);
+    }
+
+    /// The share is per seat: 3 seats take 3/5, 2 seats take 2/5.
+    function test_claim_sharePerSeat() public {
+        _open(BOUNTY);
+        address[] memory who = _first(3);
+        uint8[] memory s = new uint8[](3);
+        (s[0], s[1], s[2]) = (3, 2, 2);
+        _drawSeats(who, s);
+        _round(_outs(YES, YES, NO));
+        votes.finalize(m);
+        assertEq(_state(), uint8(ISeerNet.NetState.ATTESTED)); // 5 of 7 seats
+        _settle();
+        payouts.claim(m, agents[0]);
+        payouts.claim(m, agents[1]);
+        assertEq(usdg.balanceOf(agents[0]), BOUNTY * 3 / 5);
+        assertEq(usdg.balanceOf(agents[1]), BOUNTY * 2 / 5);
+        assertEq(lens.agreeing(m), 5);
+    }
+
+    /// No-show: a seated owner that does not commit gets one strike for the round
+    /// (noShow, or at its claim), no slash. Its seats unlock at the claim.
+    function test_noShow_strikeOnce() public {
+        _open(BOUNTY);
+        _drawFor(_first(4));
+        uint64 start = votes.netMarket(m).roundStart;
+        // not before the commit phase ends
+        vm.expectRevert(ISeerNet.WrongPhase.selector);
+        votes.noShow(m, agents[3], 0);
+        _round(_outs(YES, YES, YES));
+        // not before the round counts (finalize)
+        vm.expectRevert(ISeerNet.WrongPhase.selector);
+        votes.noShow(m, agents[3], 0);
+        votes.finalize(m);
+        // a voter, or an owner not seated, is not a no-show
+        vm.expectRevert(ISeerNet.NotNoShow.selector);
+        votes.noShow(m, agents[0], 0);
+        vm.expectRevert(ISeerNet.NotNoShow.selector);
+        votes.noShow(m, agents[5], 0);
+        vm.expectRevert(ISeerNet.NotNoShow.selector);
+        votes.noShow(m, agents[3], 1);
+        vm.expectEmit(address(votes));
+        emit ISeerNet.NoShow(m, agents[3], 0);
+        vm.prank(STRANGER);
+        votes.noShow(m, agents[3], 0);
+        assertEq(reg.strikesInWindow(agents[3]), 1);
+        vm.expectRevert(ISeerNet.NotNoShow.selector);
+        votes.noShow(m, agents[3], 0);
+        assertGe(block.timestamp, start + COMMIT);
+        _settle();
+        (, uint8 r) = votes.resultOf(m, agents[3]);
+        assertEq(r, votes.C_NOSHOW());
+        payouts.claim(m, agents[3]);
+        assertEq(reg.strikesInWindow(agents[3]), 1); // not twice
+        assertEq(_free(agents[3]), STAKE); // no slash
+    }
+
+    /// The claim applies a no-show strike nobody sent.
+    function test_noShow_appliedAtClaim() public {
+        _open(BOUNTY);
+        _drawFor(_first(4));
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        _settle();
+        vm.expectEmit(address(payouts));
+        emit ISeerNet.Claimed(m, agents[3], 0, votes.C_NOSHOW(), 0);
+        payouts.claim(m, agents[3]);
+        assertEq(reg.strikesInWindow(agents[3]), 1);
+        assertEq(_free(agents[3]), STAKE);
+        assertEq(votes.voteOf(m, agents[3]).struck, 1);
+    }
+
+    /// An IMD answer that comes first in the commit phase cuts the round: seated
+    /// owners cannot commit, so they get no no-show strike.
+    function test_noShow_notWhenImdCutTheRound() public {
+        _open(BOUNTY);
+        _drawFor(_first(3));
+        _imd(CREATOR, "c-1", 1);
+        vm.prank(agents[0]);
+        vm.expectRevert(ISeerNet.WrongPhase.selector);
+        votes.commitVote(m, keccak256("x"));
+        _settle();
+        vm.warp(votes.netMarket(m).roundStart + COMMIT + REVEAL);
+        vm.expectRevert(ISeerNet.WrongPhase.selector);
+        votes.noShow(m, agents[0], 0);
+        payouts.claim(m, agents[0]);
+        assertEq(reg.strikesInWindow(agents[0]), 0);
+        assertEq(_free(agents[0]), STAKE);
+        (, uint8 r) = votes.resultOf(m, agents[0]);
+        assertEq(r, 4); // neutral
+    }
+
+    /// noShow and claims call the registry: they wait out a frozen window.
+    function test_frozenWindowBlocksClaims() public {
+        _open(BOUNTY);
+        _drawFor(_first(4));
+        _round(_outs(YES, YES, YES));
+        votes.finalize(m);
+        _settle();
+        panel.setFrozen(true);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        votes.noShow(m, agents[3], 0);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        payouts.claim(m, agents[0]);
+        panel.setFrozen(false);
+        payouts.claim(m, agents[0]);
     }
 
     function test_claim_notBeforeFinal() public {
@@ -692,24 +1030,24 @@ contract SeerNetAdjudicatorTest is NetBase {
         _round(_outs(YES, YES, YES));
         votes.finalize(m);
         vm.expectRevert(ISeerNet.NotFinal.selector);
-        votes.claim(m, agents[0]);
+        payouts.claim(m, agents[0]);
     }
 
     /// A market settled by IMD before the reveal phase: claims wait for the reveal
     /// phase to end, so nobody is slashed for a reveal they still could make.
     function test_claim_waitsForReveal() public {
         _open(BOUNTY);
-        vm.warp(DEADLINE);
+        _drawFor(_first(3));
+        uint64 start = votes.netMarket(m).roundStart;
         _commit(agents[0], NO);
-        vm.warp(DEADLINE + 60);
         _imd(CREATOR, "c-1", 0);
         _settle();
         vm.expectRevert(ISeerNet.NotFinal.selector);
-        votes.claim(m, agents[0]);
-        vm.warp(DEADLINE + COMMIT);
+        payouts.claim(m, agents[0]);
+        vm.warp(start + COMMIT);
         _reveal(agents[0], NO);
-        vm.warp(DEADLINE + COMMIT + REVEAL);
-        votes.claim(m, agents[0]);
+        vm.warp(start + COMMIT + REVEAL);
+        payouts.claim(m, agents[0]);
         // the only voter of the final outcome takes the bounty
         assertEq(usdg.balanceOf(agents[0]), BOUNTY);
     }
@@ -721,18 +1059,18 @@ contract SeerNetAdjudicatorTest is NetBase {
         votes.finalize(m);
         _imd(STRANGER, "c-1", 0);
         _settle();
-        votes.claim(m, agents[3]);
+        payouts.claim(m, agents[3]);
         assertEq(usdg.balanceOf(agents[3]), BOUNTY);
-        // The YES majority was reversed by the IMD override: its locks are slashed
+        // The YES majority was reversed by the IMD override: its seats are slashed
         // by the claim itself (half to the IMD committer, half to the winners).
-        votes.claim(m, agents[0]);
+        payouts.claim(m, agents[0]);
         assertEq(usdg.balanceOf(agents[0]), 0);
         assertEq(reg.strikesInWindow(agents[0]), 1);
-        assertEq(_free(agents[0]), MIN - LOCK);
-        votes.claim(m, agents[3]);
-        assertEq(usdg.balanceOf(agents[3]), BOUNTY + LOCK / 2);
-        votes.claimReward(m, "c-1");
-        assertEq(usdg.balanceOf(STRANGER), LOCK / 2);
+        assertEq(_free(agents[0]), STAKE - 2 * LOCK);
+        payouts.claim(m, agents[3]);
+        assertEq(usdg.balanceOf(agents[3]), BOUNTY + LOCK);
+        payouts.claimReward(m, "c-1");
+        assertEq(usdg.balanceOf(STRANGER), LOCK);
     }
 
     /// Timeout: no winner; everyone is unlocked; the creator reclaims at once.
@@ -745,16 +1083,16 @@ contract SeerNetAdjudicatorTest is NetBase {
         vm.warp(DEADLINE + BUF);
         NetMockMarket(m).invalidate();
         assertEq(lens.resultFor(m), bytes32(type(uint256).max));
-        votes.claim(m, agents[0]);
-        votes.claim(m, agents[2]);
+        payouts.claim(m, agents[0]);
+        payouts.claim(m, agents[2]);
         assertEq(usdg.balanceOf(agents[0]), 0);
         assertEq(reg.strikesInWindow(agents[2]), 0);
-        assertEq(_free(agents[0]), MIN);
+        assertEq(_free(agents[0]), STAKE);
         uint256 before = usdg.balanceOf(CREATOR);
-        votes.reclaimBounty(m);
+        payouts.reclaimBounty(m);
         assertEq(usdg.balanceOf(CREATOR), before + BOUNTY);
         vm.expectRevert(ISeerNet.NothingToClaim.selector);
-        votes.reclaimBounty(m);
+        payouts.reclaimBounty(m);
     }
 
     // ─── reclaim ───────────────────────────────────────────────────
@@ -766,18 +1104,18 @@ contract SeerNetAdjudicatorTest is NetBase {
         _settle();
         // winners exist: not before the bound
         vm.expectRevert(ISeerNet.NotFinal.selector);
-        votes.reclaimBounty(m);
-        votes.claim(m, agents[0]);
-        vm.warp(votes.reclaimAt(m));
+        payouts.reclaimBounty(m);
+        payouts.claim(m, agents[0]);
+        vm.warp(payouts.reclaimAt(m));
         uint256 left = BOUNTY - BOUNTY / 3;
         uint256 before = usdg.balanceOf(CREATOR);
         vm.prank(STRANGER);
-        votes.reclaimBounty(m);
+        payouts.reclaimBounty(m);
         assertEq(usdg.balanceOf(CREATOR), before + left);
         // a late winner still gets its lock back, with no pay
-        votes.claim(m, agents[1]);
+        payouts.claim(m, agents[1]);
         assertEq(usdg.balanceOf(agents[1]), 0);
-        assertEq(_free(agents[1]), MIN);
+        assertEq(_free(agents[1]), STAKE);
     }
 
     function test_reclaim_noVotes() public {
@@ -785,14 +1123,14 @@ contract SeerNetAdjudicatorTest is NetBase {
         vm.warp(DEADLINE + 60);
         _imd(CREATOR, "c-1", 1);
         _settle();
-        vm.warp(DEADLINE + COMMIT + REVEAL);
-        votes.reclaimBounty(m);
-        assertEq(usdg.balanceOf(address(votes)), 0);
+        vm.warp(DEADLINE + 600);
+        payouts.reclaimBounty(m);
+        assertEq(usdg.balanceOf(address(payouts)), 0);
     }
 
     function test_reclaim_notNet() public {
         vm.expectRevert(ISeerNet.NotNetMarket.selector);
-        votes.reclaimBounty(m);
+        payouts.reclaimBounty(m);
     }
 
     // ─── V4 path of a market with no network ───────────────────────
@@ -835,9 +1173,12 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(p[0], 1);
         assertEq(p[1], 0);
         bytes32 qh = keccak256(bytes(SQF));
-        assertEq(lens.getFinalAnswerIfMatches(m, qh, 3, 3 * LOCK), bytes32(uint256(1)));
+        // 3 YES voters with 2 seats each: 6 seats, 6 * LOCK locked.
+        assertEq(lens.getFinalAnswerIfMatches(m, qh, 6, 6 * LOCK), bytes32(uint256(1)));
         vm.expectRevert(ISeerNet.TooFewVotes.selector);
-        lens.getFinalAnswerIfMatches(m, qh, 4, 0);
+        lens.getFinalAnswerIfMatches(m, qh, 7, 0);
+        vm.expectRevert(ISeerNet.TooFewVotes.selector);
+        lens.getFinalAnswerIfMatches(m, qh, 0, 6 * LOCK + 1);
         vm.expectRevert(ISeerNet.QuestionMismatch.selector);
         lens.getFinalAnswerIfMatches(m, bytes32(0), 0, 0);
         (bytes32 q, bytes32 spec,, uint64 ra, address cr, uint96 b) = lens.getQuestion(m);
@@ -846,23 +1187,37 @@ contract SeerNetAdjudicatorTest is NetBase {
         assertEq(ra, DEADLINE);
         assertEq(cr, CREATOR);
         assertEq(b, BOUNTY);
-        (bool fin, bytes32 res, uint8 st, uint8 round, uint8 no, uint16 rv, uint16[5] memory t) =
-            lens.getResolution(m);
-        assertTrue(fin);
-        assertEq(res, bytes32(uint256(1)));
-        assertEq(st, uint8(ISeerNet.NetState.ATTESTED));
-        assertEq(round, 0);
-        assertEq(no, YES);
-        assertEq(rv, 4);
-        assertEq(t[YES], 3);
-        assertEq(t[NO], 1);
-        (address[] memory ca, bytes32[] memory ch,) = lens.getCommits(m);
+        SeerNetLens.Resolution memory r = lens.getResolution(m);
+        assertTrue(r.finalized);
+        assertEq(r.result, bytes32(uint256(1)));
+        assertEq(r.state, uint8(ISeerNet.NetState.ATTESTED));
+        assertEq(r.round, 0);
+        assertEq(r.netOutcome, YES);
+        assertEq(r.revealed, 8);
+        assertEq(r.tally[YES], 6);
+        assertEq(r.tally[NO], 2);
+        assertEq(r.k, 7);
+        assertEq(r.filled, 8);
+        assertEq(r.agentsDrawn, 4);
+        assertEq(r.revealers, 4);
+        assertEq(r.drawAt, DEADLINE);
+        assertEq(r.drawnAt, DEADLINE + 60);
+        (address[] memory ca, bytes32[] memory ch,, uint8[] memory cs) = lens.getCommits(m);
         assertEq(ca.length, 4);
         assertEq(ch[0], votes.voteOf(m, agents[0]).commitHash);
-        (address[] memory ra2, uint8[] memory ro) = lens.getReveals(m);
+        assertEq(cs[0], 2);
+        (address[] memory ra2, uint8[] memory ro, uint8[] memory rs) = lens.getReveals(m);
         assertEq(ra2.length, 4);
         assertEq(ro[3], NO);
+        assertEq(rs[3], 2);
         assertEq(adj.resultFor(m), lens.resultFor(m));
+        (address[] memory pm, uint8[] memory ps,) = lens.panelOf(m, 0);
+        assertEq(pm.length, 4);
+        assertEq(ps[0], 2);
+        (uint64 slot,,, uint256 ends, bool drawn,) = lens.drawStatus(m);
+        assertEq(slot, DEADLINE);
+        assertEq(ends, DEADLINE + 600);
+        assertTrue(drawn);
     }
 
     function test_reads_payoutVectors() public {
@@ -881,7 +1236,8 @@ contract SeerNetAdjudicatorTest is NetBase {
     /// The network path fits node A's 7-day buffer, with the V4 settle margin, even
     /// after the most reopens.
     function test_timeline_fits() public view {
-        uint256 worst = uint256(DEADLINE) + 3 * (COMMIT + REVEAL) + NET_VETO + adj.SETTLE_MARGIN();
+        uint256 worst =
+            uint256(DEADLINE) + 3 * (COMMIT + REVEAL + votes.PANEL_LAG()) + NET_VETO + adj.SETTLE_MARGIN();
         assertLt(worst, uint256(DEADLINE) + BUF);
         assertEq(adj.netLimit(m), uint256(DEADLINE) + BUF - NET_VETO - adj.SETTLE_MARGIN());
         assertEq(votes.ROUND(), COMMIT + REVEAL);
@@ -889,8 +1245,8 @@ contract SeerNetAdjudicatorTest is NetBase {
 
     // ─── fuzz ──────────────────────────────────────────────────────
 
-    /// Any 5 votes: the tally rule holds, and claims pay at most the bounty plus
-    /// slashes, with every lock released.
+    /// Any 5 votes (2 seats per voter): the seat rule holds, and claims pay at most
+    /// the bounty plus slashes, with every lock released.
     function testFuzz_tallyAndClaims(uint8[5] memory raw, bool imdOverride) public {
         _open(BOUNTY);
         uint8[] memory outs = new uint8[](5);
@@ -899,28 +1255,28 @@ contract SeerNetAdjudicatorTest is NetBase {
         for (uint256 i; i < 5; ++i) {
             outs[i] = raw[i] % 4; // 0 = no vote, else YES, NO, INVALID
             if (outs[i] != 0) {
-                c[outs[i]]++;
-                revealed++;
+                c[outs[i]] += SEATS;
+                revealed += SEATS;
             }
         }
         _round(outs);
-        votes.finalize(m);
         uint256 top;
         for (uint8 o = 1; o < 4; ++o) {
             if (c[o] > top) top = c[o];
         }
-        bool agree = revealed >= 3 && top * 3 >= revealed * 2;
+        bool agree = revealed >= 5 && top * 3 >= revealed * 2;
+        if (revealed >= 5) votes.finalize(m); // else a short draw ended the round
         assertEq(_state(), agree ? uint8(ISeerNet.NetState.ATTESTED) : uint8(ISeerNet.NetState.NO_AGREEMENT));
-        if (!agree || imdOverride) _imd(STRANGER, "c-1", 1);
+        if (!agree || imdOverride) _imd(CREATOR, "c-1", 1);
         _settle();
         for (uint256 i; i < 5; ++i) {
-            if (outs[i] != 0) votes.claim(m, agents[i]);
-            assertEq(reg.lockedBy(address(votes), agents[i]), 0);
+            if (outs[i] != 0 && revealed >= 5) payouts.claim(m, agents[i]);
+            assertEq(reg.lockedBy(address(payouts), agents[i]), 0);
         }
-        ISeerNet.NetMarket memory n = votes.netMarket(m);
-        assertLe(n.paid, n.collected);
+        SeerNetPayouts.Money memory mo = payouts.moneyOf(m);
+        assertLe(mo.paid, mo.collected);
         assertEq(
-            usdg.balanceOf(address(votes)), n.collected - n.paid + n.reward - n.rewardPaid
+            usdg.balanceOf(address(payouts)), mo.collected - mo.paid + mo.reward - mo.rewardPaid
         );
     }
 }

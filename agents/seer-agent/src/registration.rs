@@ -6,6 +6,9 @@ use alloy::primitives::{Address, Bytes, U256};
 use alloy::sol_types::SolCall;
 use serde_json::{Value, json};
 
+/// MCP protocol version (the current spec at modelcontextprotocol.io/specification).
+pub const MCP_PROTOCOL_VERSION: &str = "2026-07-28";
+
 /// ERC-8004 Identity registry on Robinhood Chain testnet.
 pub const IDENTITY_46630: &str = "0x8004A818BFB912233c491871b3d84c89A494BD9e";
 
@@ -22,7 +25,7 @@ pub fn registration(
     }
     services.push(json!({ "name": "seer", "endpoint": format!("eip155:{chain_id}:{registry}"), "version": "net-1" }));
     services.push(
-        json!({ "name": "MCP", "endpoint": "https://app.seer.zone/mcp", "version": "2025-06-18" }),
+        json!({ "name": "MCP", "endpoint": "https://app.seer.zone/mcp", "version": MCP_PROTOCOL_VERSION }),
     );
     json!({
         "type": "https://eips.ethereum.org/EIPS/eip-8004#registration-v1",

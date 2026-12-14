@@ -5,7 +5,7 @@ import {Test, Vm} from "forge-std/Test.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SeerAgentRegistry} from "src/net/SeerAgentRegistry.sol";
 import {ISeerAgentRegistry} from "src/net/ISeerAgentRegistry.sol";
-import {MockUSDG, MockIdentity} from "test/net/Mocks.sol";
+import {MockUSDG, MockIdentity, MockPanel} from "test/net/Mocks.sol";
 
 /// @notice Shared setup: testnet settings, a mock token, a mock identity registry and
 ///         two bound slashers.
@@ -22,6 +22,7 @@ abstract contract RegistryBase is Test {
     MockUSDG usdg;
     MockIdentity idReg;
     SeerAgentRegistry reg;
+    MockPanel panel;
 
     address alice = makeAddr("alice");
     address bob = makeAddr("bob");
@@ -40,7 +41,8 @@ abstract contract RegistryBase is Test {
         address[] memory s = new address[](2);
         s[0] = sA;
         s[1] = sB;
-        reg.bindSlashers(s);
+        panel = new MockPanel(address(reg));
+        reg.bindSlashers(s, address(panel));
         for (uint256 i; i < 2; ++i) {
             address who = s[i];
             usdg.mint(who, 1_000e6);
@@ -59,7 +61,8 @@ abstract contract RegistryBase is Test {
             UNBOND,
             LIMIT,
             WINDOW,
-            COOL
+            COOL,
+            0
         );
     }
 
@@ -76,19 +79,19 @@ abstract contract RegistryBase is Test {
     }
 
     function _stake(address who) internal view returns (uint96 s) {
-        (s,,,,,,,) = reg.agents(who);
+        (s,,,,,,,,) = reg.agents(who);
     }
 
     function _locked(address who) internal view returns (uint96 l) {
-        (, l,,,,,,) = reg.agents(who);
+        (, l,,,,,,,) = reg.agents(who);
     }
 
     function _coolUntil(address who) internal view returns (uint64 c) {
-        (,,,, c,,,) = reg.agents(who);
+        (,,,, c,,,,) = reg.agents(who);
     }
 
     function _op(address who) internal view returns (address op, address pending) {
-        (,,,,, op, pending,) = reg.agents(who);
+        (,,,,,, op, pending,) = reg.agents(who);
     }
 }
 
@@ -97,19 +100,25 @@ contract SeerAgentRegistryTest is RegistryBase {
 
     function test_constructor_badConfig() public {
         vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
-        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, 0, 1, 1, 3, 1, 1);
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, 0, 1, 1, 3, 1, 1, 0);
         vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
         new SeerAgentRegistry(
-            IERC20(address(usdg)), address(0), MIN, MIN + 1, 1, 1, 3, 1, 1
+            IERC20(address(usdg)), address(0), MIN, MIN + 1, 1, 1, 3, 1, 1, 0
         );
         vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
-        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 0, 1, 1);
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 0, 1, 1, 0);
         vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
-        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 9, 1, 1);
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 9, 1, 1, 0);
         vm.expectRevert(ISeerAgentRegistry.ZeroAddress.selector);
-        new SeerAgentRegistry(IERC20(address(0)), address(0), MIN, LOCK, 1, 1, 3, 1, 1);
-        // LOCK == MIN_STAKE and STRIKE_LIMIT 8 are allowed.
-        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, MIN, 1, 1, 8, 1, 1);
+        new SeerAgentRegistry(IERC20(address(0)), address(0), MIN, LOCK, 1, 1, 3, 1, 1, 0);
+        // A weight cap below MIN_STAKE.
+        vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
+        new SeerAgentRegistry(
+            IERC20(address(usdg)), address(0), MIN, LOCK, 1, 1, 3, 1, 1, MIN - 1
+        );
+        // LOCK == MIN_STAKE, STRIKE_LIMIT 8 and a cap of MIN_STAKE are allowed.
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, MIN, 1, 1, 8, 1, 1, 0);
+        new SeerAgentRegistry(IERC20(address(usdg)), address(0), MIN, MIN, 1, 1, 8, 1, 1, MIN);
     }
 
     // ------------------------------------------------------------ join / topUp
@@ -120,7 +129,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         emit ISeerAgentRegistry.Joined(alice, 150e6, 0, "ipfs://card");
         vm.prank(alice);
         reg.join(150e6, 0, "ipfs://card");
-        (uint96 stake, uint96 locked, uint64 joinedAt, uint64 exitAt,,,,) =
+        (uint96 stake, uint96 locked, uint64 joinedAt, uint64 exitAt,,,,,) =
             reg.agents(alice);
         assertEq(stake, 150e6);
         assertEq(locked, 0);
@@ -184,7 +193,7 @@ contract SeerAgentRegistryTest is RegistryBase {
     function test_withdrawFree_aboveMinAndLocked() public {
         _join(alice, 150e6);
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         // Free room above MIN + locked = 150 - 120 = 30.
         vm.prank(alice);
         vm.expectRevert(ISeerAgentRegistry.StakeTooLow.selector);
@@ -251,7 +260,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         reg.withdraw();
         assertEq(usdg.balanceOf(alice), MIN);
         assertEq(reg.totalStake(), 0);
-        (,, uint64 joinedAt,,,,,) = reg.agents(alice);
+        (,, uint64 joinedAt,,,,,,) = reg.agents(alice);
         assertEq(joinedAt, 0);
         // Withdraw again: the agent is gone.
         vm.prank(alice);
@@ -262,7 +271,7 @@ contract SeerAgentRegistryTest is RegistryBase {
     function test_withdraw_needsLockedZero() public {
         _join(alice, MIN);
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.prank(alice);
         reg.requestExit();
         vm.warp(T0 + UNBOND + 100 days);
@@ -313,7 +322,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         // Free stake below LOCK after 5 locks.
         for (uint256 i; i < 5; ++i) {
             vm.prank(sA);
-            reg.lock(alice);
+            reg.lock(alice, LOCK);
         }
         assertFalse(reg.eligible(alice, d));
         vm.prank(sA);
@@ -434,7 +443,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         _join(alice, MIN);
         _bindOp(alice, opX);
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.prank(alice);
         reg.setOperator(opY);
         // opX still acts until opY accepts.
@@ -481,7 +490,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         _fund(alice, MIN);
         vm.prank(alice);
         reg.join(MIN, 7, "x");
-        (,,,,,,, uint256 id) = reg.agents(alice);
+        (,,,,,,,, uint256 id) = reg.agents(alice);
         assertEq(id, 7);
     }
 
@@ -506,11 +515,11 @@ contract SeerAgentRegistryTest is RegistryBase {
         reg.setAgentId(7);
         vm.prank(alice);
         reg.setAgentId(9);
-        (,,,,,,, uint256 id) = reg.agents(alice);
+        (,,,,,,,, uint256 id) = reg.agents(alice);
         assertEq(id, 9);
         vm.prank(alice);
         reg.setAgentId(0);
-        (,,,,,,, id) = reg.agents(alice);
+        (,,,,,,,, id) = reg.agents(alice);
         assertEq(id, 0);
     }
 
@@ -519,7 +528,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         _fund(alice, MIN);
         vm.prank(alice);
         reg.join(MIN, 12345, "x"); // no registry to ask
-        (,,,,,,, uint256 id) = reg.agents(alice);
+        (,,,,,,,, uint256 id) = reg.agents(alice);
         assertEq(id, 12345);
     }
 
@@ -529,27 +538,177 @@ contract SeerAgentRegistryTest is RegistryBase {
         SeerAgentRegistry r = _deploy(address(0));
         address[] memory s = new address[](1);
         s[0] = sA;
+        address p = address(new MockPanel(address(r)));
         vm.prank(stranger);
         vm.expectRevert(ISeerAgentRegistry.NotDeployer.selector);
-        r.bindSlashers(s);
+        r.bindSlashers(s, p);
         vm.expectRevert(ISeerAgentRegistry.BadConfig.selector);
-        r.bindSlashers(new address[](0));
+        r.bindSlashers(new address[](0), p);
         vm.expectRevert(ISeerAgentRegistry.ZeroAddress.selector);
-        r.bindSlashers(new address[](1));
-        r.bindSlashers(s);
+        r.bindSlashers(new address[](1), p);
+        // the panel must be a contract that names this registry
+        vm.expectRevert(ISeerAgentRegistry.BadPanel.selector);
+        r.bindSlashers(s, stranger);
+        vm.expectRevert(ISeerAgentRegistry.BadPanel.selector);
+        r.bindSlashers(s, address(panel));
+        vm.expectEmit(address(r));
+        emit ISeerAgentRegistry.SlashersBound(s, p);
+        r.bindSlashers(s, p);
         assertTrue(r.bound());
         assertTrue(r.slasher(sA));
+        assertEq(r.panel(), p);
         s[0] = sB;
         vm.expectRevert(ISeerAgentRegistry.AlreadyBound.selector);
-        r.bindSlashers(s);
+        r.bindSlashers(s, p);
         assertFalse(r.slasher(sB));
+    }
+
+    // ------------------------------------------------------------ panel hooks
+
+    /// The stored weight is the stake of a joined, not exiting, not cooling agent
+    /// at or above MIN_STAKE, else 0. Each change goes to the panel.
+    function test_hook_weightFollowsStake() public {
+        _join(alice, MIN);
+        // Not in the tree until SENIORITY old, then sync puts it in.
+        assertEq(reg.weightOf(alice), 0);
+        reg.sync(alice);
+        assertEq(reg.weightOf(alice), 0);
+        vm.warp(block.timestamp + SENIORITY - 1);
+        reg.sync(alice);
+        assertEq(reg.weightOf(alice), 0);
+        vm.warp(block.timestamp + 1);
+        reg.sync(alice);
+        assertEq(reg.weightOf(alice), MIN);
+        assertEq(panel.stakeOf(alice), MIN);
+        _fund(alice, 50e6);
+        vm.prank(alice);
+        reg.topUp(50e6);
+        assertEq(panel.stakeOf(alice), MIN + 50e6);
+        vm.prank(alice);
+        reg.withdrawFree(30e6);
+        assertEq(panel.stakeOf(alice), MIN + 20e6);
+        // a lock keeps the weight (locked stake still counts)
+        vm.prank(sA);
+        reg.lock(alice, LOCK);
+        assertEq(panel.stakeOf(alice), MIN + 20e6);
+        // a slash below MIN_STAKE takes the agent out of the tree
+        vm.prank(sA);
+        reg.slash(alice, LOCK);
+        assertEq(_stake(alice), MIN);
+        assertEq(panel.stakeOf(alice), MIN);
+        vm.prank(sA);
+        reg.lock(alice, 1);
+        vm.prank(sA);
+        reg.slash(alice, 1);
+        assertEq(panel.stakeOf(alice), 0);
+        assertEq(reg.weightOf(alice), 0);
+        assertEq(panel.total(), 0);
+        // credit brings it back
+        vm.prank(sA);
+        reg.credit(alice, 1);
+        assertEq(panel.stakeOf(alice), MIN);
+        // exit takes it out
+        vm.prank(alice);
+        reg.requestExit();
+        assertEq(panel.stakeOf(alice), 0);
+    }
+
+    /// A cool-off takes the agent out; after it ends, anyone may sync it back.
+    function test_hook_coolOffAndSync() public {
+        _join(alice, MIN);
+        _join(bob, MIN);
+        vm.warp(block.timestamp + SENIORITY);
+        reg.sync(alice);
+        reg.sync(bob);
+        for (uint256 i; i < LIMIT; ++i) {
+            vm.prank(sA);
+            reg.strike(alice);
+        }
+        assertEq(panel.stakeOf(alice), 0);
+        assertEq(panel.total(), MIN);
+        vm.warp(block.timestamp + COOL);
+        assertEq(panel.stakeOf(alice), 0); // nothing changes by itself
+        vm.prank(stranger);
+        reg.sync(alice);
+        assertEq(panel.stakeOf(alice), MIN);
+        assertEq(panel.total(), 2 * MIN);
+        reg.sync(alice); // no change: no call
+        assertEq(panel.total(), 2 * MIN);
+    }
+
+    /// Before the bind, no weight is stored; sync after the bind puts the agent in.
+    function test_hook_noPanelBeforeBind() public {
+        SeerAgentRegistry r = _deploy(address(0));
+        _fund(alice, MIN);
+        vm.prank(alice);
+        usdg.approve(address(r), type(uint256).max);
+        vm.prank(alice);
+        r.join(MIN, 0, "");
+        assertEq(r.weightOf(alice), 0);
+        MockPanel p = new MockPanel(address(r));
+        address[] memory s = new address[](1);
+        s[0] = sA;
+        r.bindSlashers(s, address(p));
+        vm.warp(block.timestamp + SENIORITY);
+        r.sync(alice);
+        assertEq(r.weightOf(alice), MIN);
+        assertEq(p.stakeOf(alice), MIN);
+    }
+
+    function test_lock_zeroAmount() public {
+        _join(alice, MIN);
+        vm.prank(sA);
+        vm.expectRevert(ISeerAgentRegistry.ZeroAmount.selector);
+        reg.lock(alice, 0);
+    }
+
+    /// While the panel is frozen (a draw is due in this slot), every call that can
+    /// change a weight reverts. lock stays open: the draw itself locks seats.
+    function test_freeze_blocksWeightChanges() public {
+        _join(alice, MIN + 50e6);
+        vm.prank(sA);
+        reg.lock(alice, LOCK);
+        _fund(bob, MIN);
+        panel.setFrozen(true);
+        vm.startPrank(bob);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.join(MIN, 0, "");
+        vm.stopPrank();
+        vm.startPrank(alice);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.topUp(1);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.withdrawFree(1);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.requestExit();
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.withdraw();
+        vm.stopPrank();
+        vm.startPrank(sA);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.unlock(alice, 1);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.slash(alice, 1);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.credit(alice, 1);
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.strike(alice);
+        reg.lock(alice, LOCK); // open
+        vm.stopPrank();
+        vm.expectRevert(ISeerAgentRegistry.Frozen.selector);
+        reg.sync(alice);
+        panel.setFrozen(false);
+        _fund(alice, 1);
+        vm.prank(alice);
+        reg.topUp(1);
+        assertEq(reg.lockedBy(sA, alice), 2 * LOCK);
     }
 
     function test_nonSlasher_reverts() public {
         _join(alice, MIN);
         vm.startPrank(stranger);
         vm.expectRevert(ISeerAgentRegistry.NotSlasher.selector);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.expectRevert(ISeerAgentRegistry.NotSlasher.selector);
         reg.unlock(alice, 0);
         vm.expectRevert(ISeerAgentRegistry.NotSlasher.selector);
@@ -561,7 +720,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         vm.stopPrank();
         // The deployer is not a slasher either.
         vm.expectRevert(ISeerAgentRegistry.NotSlasher.selector);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
     }
 
     // ------------------------------------------------------------ lock
@@ -570,7 +729,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         _join(alice, MIN);
         for (uint256 i; i < 5; ++i) {
             vm.prank(i % 2 == 0 ? sA : sB);
-            reg.lock(alice);
+            reg.lock(alice, LOCK);
         }
         assertEq(_locked(alice), 5 * LOCK);
         assertEq(reg.lockedBy(sA, alice), 3 * LOCK);
@@ -578,13 +737,13 @@ contract SeerAgentRegistryTest is RegistryBase {
         assertEq(reg.freeStake(alice), 0);
         vm.prank(sA);
         vm.expectRevert(ISeerAgentRegistry.NoFreeStake.selector);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
     }
 
     function test_lock_notJoined_reverts() public {
         vm.prank(sA);
         vm.expectRevert(ISeerAgentRegistry.NotJoined.selector);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
     }
 
     function test_lock_whileExiting_reverts() public {
@@ -593,7 +752,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         reg.requestExit();
         vm.prank(sA);
         vm.expectRevert(ISeerAgentRegistry.NotActive.selector);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
     }
 
     function test_lock_whileCooling_reverts_thenCoolOffEnds() public {
@@ -603,16 +762,16 @@ contract SeerAgentRegistryTest is RegistryBase {
         assertEq(until, T0 + COOL);
         vm.prank(sA);
         vm.expectRevert(ISeerAgentRegistry.CoolingOff.selector);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         assertFalse(reg.eligible(alice, uint64(T0 + 30 days)));
         vm.warp(until - 1);
         vm.prank(sA);
         vm.expectRevert(ISeerAgentRegistry.CoolingOff.selector);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.warp(until);
         assertTrue(reg.eligible(alice, uint64(until)));
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         assertEq(_locked(alice), LOCK);
     }
 
@@ -621,7 +780,7 @@ contract SeerAgentRegistryTest is RegistryBase {
     function test_crossSlasher_cannotTouchOtherLock() public {
         _join(alice, MIN);
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.startPrank(sB);
         vm.expectRevert(ISeerAgentRegistry.OverLock.selector);
         reg.unlock(alice, 1);
@@ -634,7 +793,7 @@ contract SeerAgentRegistryTest is RegistryBase {
     function test_unlock_cappedByOwnLock() public {
         _join(alice, MIN);
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.prank(sA);
         vm.expectRevert(ISeerAgentRegistry.OverLock.selector);
         reg.unlock(alice, LOCK + 1);
@@ -647,9 +806,9 @@ contract SeerAgentRegistryTest is RegistryBase {
     function test_slash_cappedByOwnLockAndPaysSlasher() public {
         _join(alice, MIN);
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.prank(sB);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.prank(sA);
         vm.expectRevert(ISeerAgentRegistry.OverLock.selector);
         reg.slash(alice, LOCK + 1);
@@ -762,9 +921,9 @@ contract SeerAgentRegistryTest is RegistryBase {
     function test_afterExit_everySlashPathWorks() public {
         _join(alice, MIN);
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.prank(sB);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.prank(alice);
         reg.requestExit();
         // After exit: slash, unlock, credit and strike all work.
@@ -799,7 +958,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         _join(alice, amount);
         for (uint256 i; i < locks; ++i) {
             vm.prank(sA);
-            reg.lock(alice);
+            reg.lock(alice, LOCK);
         }
         uint256 keep = uint256(MIN) + uint256(locks) * LOCK;
         uint256 room = amount > keep ? amount - keep : 0;
@@ -820,7 +979,7 @@ contract SeerAgentRegistryTest is RegistryBase {
     function testFuzz_slashNeverOverOwnLock(uint96 amt, bool other) public {
         _join(alice, MIN);
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         address s = other ? sB : sA;
         uint96 cap = other ? 0 : LOCK;
         vm.prank(s);
@@ -878,7 +1037,7 @@ contract SeerAgentRegistryTest is RegistryBase {
         assertEq(_coolUntil(alice), T0 + 15 days + COOL);
         vm.prank(sA);
         vm.expectRevert(ISeerAgentRegistry.CoolingOff.selector);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
     }
 
     /// @dev A cool-off that runs past withdraw stays for a rejoin.
@@ -899,10 +1058,10 @@ contract SeerAgentRegistryTest is RegistryBase {
         assertEq(_coolUntil(alice), until);
         vm.prank(sA);
         vm.expectRevert(ISeerAgentRegistry.CoolingOff.selector);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
         vm.warp(until);
         vm.prank(sA);
-        reg.lock(alice);
+        reg.lock(alice, LOCK);
     }
 
     /// @dev removeOperator names the pending op it clears.

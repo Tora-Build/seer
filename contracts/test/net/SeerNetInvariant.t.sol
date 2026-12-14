@@ -10,13 +10,17 @@ import {ISeerNet} from "src/net/ISeerNet.sol";
 import {SeerAgentRegistry} from "src/net/SeerAgentRegistry.sol";
 import {SeerNetAdjudicator} from "src/net/SeerNetAdjudicator.sol";
 import {SeerNetVotes} from "src/net/SeerNetVotes.sol";
-import {MockUSDG} from "test/net/Mocks.sol";
+import {SeerNetPayouts} from "src/net/SeerNetPayouts.sol";
+import {MockUSDG, MockPanel} from "test/net/Mocks.sol";
 
 /// @notice Drives two network markets with random calls from agents, strangers and
-///         the guardian. A call that reverts is skipped (try/catch).
+///         the guardian. A call that reverts is skipped (try/catch). Draws seat a
+///         random set of agents with 1 to 3 seats each (4 to 6 in a re-vote).
 contract NetHandler is Test {
     SeerNetAdjudicator public adj;
     SeerNetVotes public votes;
+    SeerNetPayouts public payouts;
+    MockPanel public panel;
     address[] public markets;
     address[] public agents;
     address public guard;
@@ -34,6 +38,8 @@ contract NetHandler is Test {
     ) {
         adj = adj_;
         votes = adj_.votes();
+        payouts = SeerNetPayouts(address(votes.payouts()));
+        panel = MockPanel(address(votes.panel()));
         markets = markets_;
         agents = agents_;
         guard = guard_;
@@ -56,6 +62,35 @@ contract NetHandler is Test {
         vm.warp(block.timestamp + bound(dt, 0, 8 hours));
     }
 
+    /// Draws the current round of a market: a random agent set, random seats.
+    function draw(uint256 mk, uint256 seed) public {
+        address m = _m(mk);
+        ISeerNet.NetMarket memory n = votes.netMarket(m);
+        if (n.drawnAt != 0 || n.drawAt == 0) return;
+        if (block.timestamp < uint256(n.drawAt) + 60) vm.warp(uint256(n.drawAt) + 60);
+        _setPanel(seed, n.revote == 1);
+        try votes.draw(m, "") {
+            ok["draw"]++;
+        } catch {}
+    }
+
+    function _setPanel(uint256 seed, bool revote) internal {
+        uint256 count = bound(seed, 1, agents.length);
+        address[] memory who = new address[](count);
+        uint8[] memory st = new uint8[](count);
+        for (uint256 i; i < count; ++i) {
+            who[i] = agents[i];
+            st[i] = uint8(1 + uint256(keccak256(abi.encode(seed, i))) % 3) + (revote ? 3 : 0);
+        }
+        panel.setPanel(who, st);
+    }
+
+    function noShow(uint256 a, uint256 mk, uint8 r) external {
+        try votes.noShow(_m(mk), _a(a), uint8(bound(r, 0, 3))) {
+            ok["noShow"]++;
+        } catch {}
+    }
+
     function commit(uint256 a, uint256 mk, uint8 o) external {
         address who = _a(a);
         address m = _m(mk);
@@ -75,7 +110,9 @@ contract NetHandler is Test {
     /// the round end. This reaches the deep states often.
     function round(uint256 mk, uint256 seed, uint256 skip) external {
         address m = _m(mk);
+        draw(mk, seed % 7 < 2 ? 6 : 3 + seed % 4);
         ISeerNet.NetMarket memory n = votes.netMarket(m);
+        if (n.drawnAt == 0) return;
         if (block.timestamp < n.roundStart) vm.warp(n.roundStart);
         if (block.timestamp >= uint256(n.roundStart) + 12 hours) return;
         uint256 count = bound(seed, 3, 5);
@@ -163,7 +200,7 @@ contract NetHandler is Test {
     }
 
     function claim(uint256 a, uint256 mk) external {
-        try votes.claim(_m(mk), _a(a)) {
+        try payouts.claim(_m(mk), _a(a)) {
             ok["claim"]++;
         } catch {}
     }
@@ -171,9 +208,9 @@ contract NetHandler is Test {
     /// A bonded challenge from one funded challenger (once per market).
     function challenge(uint256 mk) external {
         address c = address(0xC4A1);
-        MockUSDG(address(votes.token())).mint(c, 100e6);
+        MockUSDG(address(payouts.token())).mint(c, 100e6);
         vm.startPrank(c);
-        votes.token().approve(address(votes), type(uint256).max);
+        payouts.token().approve(address(payouts), type(uint256).max);
         try votes.challenge(_m(mk), bytes32(0), "") {
             ok["challenge"]++;
         } catch {}
@@ -196,19 +233,19 @@ contract NetHandler is Test {
     }
 
     function reward(uint256 mk, uint256 id) external {
-        try votes.claimReward(_m(mk), bytes32(bound(id, 1, nextId + 1))) {
+        try payouts.claimReward(_m(mk), bytes32(bound(id, 1, nextId + 1))) {
             ok["reward"]++;
         } catch {}
     }
 
     function bond(uint256 mk) external {
-        try votes.claimBond(_m(mk)) {
+        try payouts.claimBond(_m(mk)) {
             ok["bond"]++;
         } catch {}
     }
 
     function reclaim(uint256 mk) external {
-        try votes.reclaimBounty(_m(mk)) {
+        try payouts.reclaimBounty(_m(mk)) {
             ok["reclaim"]++;
         } catch {}
     }
@@ -219,7 +256,7 @@ contract NetHandler is Test {
         returns (bytes memory)
     {
         IMDAttestation.Certificate memory c;
-        (bytes32 qh,,,, uint16 panel, uint16 quorum) = adj.semanticBindings(m);
+        (bytes32 qh,,,, uint16 imdPanel, uint16 quorum) = adj.semanticBindings(m);
         c.requestId = id;
         c.chainId = 1;
         c.questionHash = qh;
@@ -229,7 +266,7 @@ contract NetHandler is Test {
         c.toBlock = 23_000_000;
         c.blockHash = bytes32(uint256(1));
         c.panelJobId = id;
-        c.panelSize = panel;
+        c.panelSize = imdPanel;
         c.quorum = quorum;
         c.agreed = quorum;
         c.issuedAt = issuedAt;
@@ -253,8 +290,8 @@ contract NetHandler is Test {
 
 /// @notice ERC-1154 rules as invariants (no claim of compliance): resultFor reverts
 ///         until final and never changes after. Money: each market is solvent alone,
-///         and the vote book holds every market's unpaid money. Locks: the registry
-///         lock of the vote book equals LOCK per open vote.
+///         and the payouts contract holds every market's unpaid money. Locks: the
+///         registry lock of the payouts contract equals the sum of the held seats.
 /// forge-config: default.invariant.runs = 64
 /// forge-config: default.invariant.depth = 80
 contract SeerNetInvariantTest is NetBase {
@@ -271,7 +308,6 @@ contract SeerNetInvariantTest is NetBase {
             vm.prank(CREATOR);
             votes.openNet(mks[i], _cfg(i == 0 ? 0 : DEADLINE + 1 days, BOUNTY), 0, "");
         }
-        vm.warp(DEADLINE);
         handler = new NetHandler(adj, mks, agents, GUARD, PK);
         targetContract(address(handler));
         // One fixed sender: a new random sender per call makes the fork fetch it.
@@ -316,7 +352,7 @@ contract SeerNetInvariantTest is NetBase {
     function invariant_marketSolvent() public view {
         uint256 owed;
         for (uint256 i; i < mks.length; ++i) {
-            ISeerNet.NetMarket memory n = votes.netMarket(mks[i]);
+            SeerNetPayouts.Money memory n = payouts.moneyOf(mks[i]);
             assertLe(n.paid, n.collected);
             assertLe(n.rewardPaid, n.reward);
             // `bond` holds the bond until it moves into `collected` or back to the
@@ -324,16 +360,32 @@ contract SeerNetInvariantTest is NetBase {
             owed += n.collected - n.paid + n.reward - n.rewardPaid + n.bond;
         }
         // Exact: no money is lost or made (leak rewards leave at once).
-        assertEq(usdg.balanceOf(address(votes)), owed);
+        assertEq(usdg.balanceOf(address(payouts)), owed);
+        assertEq(usdg.balanceOf(address(votes)), 0);
     }
 
     function invariant_locksMatchVotes() public view {
         for (uint256 a; a < agents.length; ++a) {
-            uint256 open;
+            uint256 held;
             for (uint256 i; i < mks.length; ++i) {
-                if (votes.voteOf(mks[i], agents[a]).flags & votes.F_LOCKED() != 0) ++open;
+                SeerNetPayouts.Position memory p = payouts.positionOf(mks[i], agents[a]);
+                held += p.held;
+                // held is whole seats of LOCK
+                assertEq(p.held % LOCK, 0);
             }
-            assertEq(reg.lockedBy(address(votes), agents[a]), open * LOCK);
+            assertEq(reg.lockedBy(address(payouts), agents[a]), held);
+        }
+    }
+
+    /// The vote tally is in seats: revealed is the sum of the tally, and never
+    /// more than the seats filled by the draw.
+    function invariant_tallyIsSeats() public view {
+        for (uint256 i; i < mks.length; ++i) {
+            ISeerNet.NetMarket memory n = votes.netMarket(mks[i]);
+            uint256 sum;
+            for (uint256 o; o < 5; ++o) sum += n.tally[o];
+            assertEq(sum, n.revealed);
+            if (n.drawnAt != 0) assertLe(n.revealed, n.filled);
         }
     }
 
@@ -365,20 +417,24 @@ contract SeerNetInvariantTest is NetBase {
 
     /// Shows that runs do real work: calls the contracts accepted (see -vv).
     function afterInvariant() public view {
-        console.log(
-            string.concat(
-                "ok commit ", vm.toString(handler.ok("commit")),
-                " reveal ", vm.toString(handler.ok("reveal")),
-                " finalize ", vm.toString(handler.ok("finalize")),
-                " imd ", vm.toString(handler.ok("imd")),
-                " settle ", vm.toString(handler.ok("settle")),
-                " claim ", vm.toString(handler.ok("claim")),
-                " leak ", vm.toString(handler.ok("leak")),
-                " reclaim ", vm.toString(handler.ok("reclaim")),
-                " challenge ", vm.toString(handler.ok("challenge")),
-                " reward ", vm.toString(handler.ok("reward")),
-                " bond ", vm.toString(handler.ok("bond"))
-            )
-        );
+        string[14] memory n = [
+            "draw",
+            "commit",
+            "noShow",
+            "reveal",
+            "finalize",
+            "imd",
+            "settle",
+            "claim",
+            "leak",
+            "reclaim",
+            "challenge",
+            "reward",
+            "bond",
+            "veto"
+        ];
+        for (uint256 i; i < n.length; ++i) {
+            console.log(n[i], handler.ok(bytes32(bytes(n[i]))));
+        }
     }
 }

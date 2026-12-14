@@ -2,21 +2,37 @@
 # Copy to <agent home>/policy.toml. Check it with `seer-agent policy simulate`.
 
 [tx]
-# The contracts (by name "votes", "registry", or by address) and the functions the
-# operator key may call. Any other call is refused before it is signed.
+# The contracts (by name "votes", "registry", "payouts", "panel", or by address)
+# and the functions the operator key may call. Any other call is refused before
+# it is signed.
 allow = [
-  { contract = "votes", functions = ["commitVote", "revealVote", "finalize", "claim"] },
-  # Relays of owner-signed messages. The operator pays the gas; the owner's
-  # signature decides what happens. Remove them if you do not relay.
+  # draw relays the drand beacon and draws the panel of a round. Any agent may
+  # send it. Add "noShow" if you set strike_no_shows = true in config.toml.
+  { contract = "votes", functions = ["commitVote", "revealVote", "finalize", "draw"] },
+  # Claims are on SeerNetPayouts. A claim pays the owner and releases its lock.
+  { contract = "payouts", functions = ["claim"] },
+  # sync puts the owner back in the stake tree after a cool-off.
+  # The others are relays of owner-signed messages. The operator pays the gas; the
+  # owner's signature decides what happens. Remove them if you do not relay.
   { contract = "registry", functions = [
+    "sync",
     "acceptOperator", "joinWithAuthorization", "joinWithPermit2",
     "topUpWithAuthorization", "topUpWithPermit2", "setOperatorBySig",
+    # The owner's kill switch (seer-agent stop-operator --relay).
+    "removeOperatorBySig",
   ] },
 ]
-# Gas limit of one transaction.
-max_gas_per_tx = 1500000
+# Gas limit of one transaction. In a forge test with 306 agents, a draw took about
+# 1.6 million gas (7 seats) and a re-vote draw about 3.1 million (15 seats). The
+# agent asks for the estimate times 1.2. Keep this at 5 million or more, or the
+# agent cannot relay a re-vote draw.
+max_gas_per_tx = 5000000
 # Gas of all transactions in one UTC day.
 max_gas_per_day = 30000000
+# Gas of the day kept for this agent's own commits and reveals. Relays for other
+# markets or owners (draw, noShow) stop when the day's gas reaches
+# max_gas_per_day less this value.
+vote_reserve_gas = 5000000
 # x402 spend in one UTC day (token units). The agent has no x402 client yet; keep 0.
 max_x402_spend_per_day = "0"
 

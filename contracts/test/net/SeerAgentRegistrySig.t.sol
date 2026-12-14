@@ -42,7 +42,8 @@ contract SeerAgentRegistrySigTest is RegistryBase {
             UNBOND,
             LIMIT,
             WINDOW,
-            COOL
+            COOL,
+            0
         );
         gusd.mint(own, 1_000e6);
         usdg.mint(own, 1_000e6);
@@ -184,7 +185,7 @@ contract SeerAgentRegistrySigTest is RegistryBase {
         vm.prank(relayer);
         reg3009.joinWithAuthorization(own, MIN, 0, opHot, a);
 
-        (uint96 stake,, uint64 joinedAt,,, address op, address pending,) =
+        (uint96 stake,, uint64 joinedAt,,,, address op, address pending,) =
             reg3009.agents(own);
         assertEq(stake, MIN);
         assertEq(joinedAt, block.timestamp);
@@ -259,7 +260,7 @@ contract SeerAgentRegistrySigTest is RegistryBase {
             _auth3009For(ownPk, own, 30e6, tn, block.timestamp + 1, salt);
         vm.prank(relayer);
         reg3009.topUpWithAuthorization(own, 30e6, a);
-        (uint96 stake,,,,,,,) = reg3009.agents(own);
+        (uint96 stake,,,,,,,,) = reg3009.agents(own);
         assertEq(stake, MIN + 30e6);
         assertEq(reg3009.totalStake(), MIN + 30e6);
         // Replay fails: the token marks the nonce as used.
@@ -305,7 +306,7 @@ contract SeerAgentRegistrySigTest is RegistryBase {
         SeerAgentRegistry.Auth memory a5 = _auth3009(MIN, n5, block.timestamp + 10);
         vm.prank(relayer);
         reg3009.joinWithAuthorization(own, MIN, 5, address(0), a5);
-        (,,,,,,, uint256 agentId) = reg3009.agents(own);
+        (,,,,,,,, uint256 agentId) = reg3009.agents(own);
         assertEq(agentId, 5);
     }
 
@@ -543,9 +544,9 @@ contract SeerAgentRegistrySigTest is RegistryBase {
         assertEq(_stake(own), MIN);
         assertEq(reg.nonces(own), 0);
         assertEq(usdg.balanceOf(opHot), 500e6);
-        (,,,,, address op,,) = reg.agents(own);
+        (,,,,,, address op,,) = reg.agents(own);
         assertEq(op, opHot);
-        (,, uint64 joinedAt, uint64 exitAt,,,,) = reg.agents(own);
+        (,, uint64 joinedAt, uint64 exitAt,,,,,) = reg.agents(own);
         assertGt(joinedAt, 0);
         assertEq(exitAt, 0);
     }

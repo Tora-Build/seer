@@ -26,7 +26,8 @@ contract SeerAgentRegistryForkTest is Test {
     function setUp() public {
         if (block.chainid != 46630) vm.skip(true);
         reg = new SeerAgentRegistry(
-            IERC20(USDG), IDENTITY, 100e6, 20e6, 1 days, 14 days, 3, 30 days, 7 days
+            IERC20(USDG), IDENTITY, 100e6, 20e6, 1 days, 14 days, 3, 30 days, 7 days,
+            0
         );
     }
 
@@ -45,7 +46,7 @@ contract SeerAgentRegistryForkTest is Test {
         IERC20(USDG).approve(address(reg), 100e6);
         reg.join(100e6, 0, "fork");
         vm.stopPrank();
-        (uint96 stake,, uint64 joinedAt,,,,,) = reg.agents(owner);
+        (uint96 stake,, uint64 joinedAt,,,,,,) = reg.agents(owner);
         assertEq(stake, 100e6);
         assertEq(joinedAt, block.timestamp);
         assertEq(IERC20(USDG).balanceOf(address(reg)), 100e6);
@@ -106,7 +107,7 @@ contract SeerAgentRegistryForkTest is Test {
 
         vm.prank(op);
         reg.joinWithPermit2(o, 100e6, 0, op, 77, dl, abi.encodePacked(r, s, v));
-        (uint96 stake,,,,,,,) = reg.agents(o);
+        (uint96 stake,,,,,,,,) = reg.agents(o);
         assertEq(stake, 100e6);
         assertEq(reg.resolve(op), o);
     }
@@ -116,7 +117,8 @@ contract SeerAgentRegistryForkTest is Test {
     function test_fork_joinWithRealUsdg3009() public {
         (address o, uint256 pk) = makeAddrAndKey("fork3009Owner");
         SeerAgentRegistry r3009 = new SeerAgentRegistry(
-            IERC20(REAL_USDG), IDENTITY, 100e6, 20e6, 1 days, 2 days, 3, 30 days, 7 days
+            IERC20(REAL_USDG), IDENTITY, 100e6, 20e6, 1 days, 2 days, 3, 30 days, 7 days,
+            0
         );
         try this.dealUsdg(o, 100e6) {}
         catch {
@@ -155,7 +157,7 @@ contract SeerAgentRegistryForkTest is Test {
         r3009.joinWithAuthorization(
             o, 100e6, 0, address(0), SeerAgentRegistry.Auth(0, vb, salt, v, r, s)
         );
-        (uint96 stake,,,,,,,) = r3009.agents(o);
+        (uint96 stake,,,,,,,,) = r3009.agents(o);
         assertEq(stake, 100e6);
         assertEq(IERC20(REAL_USDG).balanceOf(address(r3009)), 100e6);
     }

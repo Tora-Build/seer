@@ -7,19 +7,9 @@ import {
 } from "@openzeppelin/contracts/utils/cryptography/SignatureChecker.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
 import {IIdentityRegistry} from "src/net/IIdentityRegistry.sol";
-
-/// @notice Plain 6-decimal token with a public mint, like the testnet USDG.
-contract MockUSDG is ERC20 {
-    constructor() ERC20("Mock USDG", "USDG") {}
-
-    function decimals() public pure override returns (uint8) {
-        return 6;
-    }
-
-    function mint(address to, uint256 amount) external {
-        _mint(to, amount);
-    }
-}
+// The test token lives in src/mocks (the deploy script uses it too). Tests import
+// it from here.
+import {MockUSDG} from "src/mocks/MockUSDG.sol";
 
 /// @notice ERC-8004 IdentityRegistry stand-in: ownerOf reverts for an unknown id.
 contract MockIdentity is IIdentityRegistry {
@@ -234,5 +224,119 @@ contract Mock1271Wallet {
             }
         }
         return ret;
+    }
+}
+
+interface ICanSit {
+    function canSit(address market, address owner) external view returns (bool);
+}
+
+/// @notice SeerNetPanel stand-in for the vote and payout tests: the test sets the
+///         members and seats of the next draw. Like the real panel, it checks the
+///         draw window (slot + 60 s to slot + 10 min) and skips an owner the votes
+///         contract does not let sit (canSit). It does not check stake, seniority
+///         or cool-off. The real panel has its own tests (SeerNetPanel.t.sol,
+///         SeerNetFlow.t.sol).
+contract MockPanel {
+    struct DrawRec {
+        uint64 slot;
+        uint64 beaconRound;
+        uint64 drawnAt;
+        uint8 k;
+        uint8 filled;
+        uint16 tries;
+    }
+
+    uint64 public constant DRAW_DELAY = 60;
+    uint64 public constant DRAW_WINDOW = 600;
+
+    address public registry;
+    bool public frozen;
+    uint256 public total;
+    mapping(address => uint256) public stakeOf;
+    mapping(uint64 => uint32) public pending;
+    address[] internal _who;
+    uint8[] internal _seats;
+    mapping(address => mapping(uint8 => address[])) internal _members;
+    mapping(address => mapping(uint8 => uint8[])) internal _memberSeats;
+    mapping(address => mapping(uint8 => DrawRec)) internal _rec;
+    uint256 public draws;
+
+    error DrawClosed();
+
+    constructor(address registry_) {
+        registry = registry_;
+    }
+
+    function setStake(address owner, uint256 weight) external {
+        require(msg.sender == registry, "not registry");
+        total = total - stakeOf[owner] + weight;
+        stakeOf[owner] = weight;
+    }
+
+    function setFrozen(bool f) external {
+        frozen = f;
+    }
+
+    function setPanel(address[] calldata who, uint8[] calldata seats) external {
+        _who = who;
+        _seats = seats;
+    }
+
+    function schedule(uint64 slot) external {
+        ++pending[slot];
+    }
+
+    function draw(
+        address market,
+        uint8 round,
+        uint8 k,
+        uint8 minSeats,
+        uint64,
+        uint64 slot,
+        bytes calldata
+    ) external returns (address[] memory members, uint8[] memory seats) {
+        if (
+            block.timestamp < uint256(slot) + DRAW_DELAY
+                || block.timestamp >= uint256(slot) + DRAW_WINDOW
+        ) {
+            revert DrawClosed();
+        }
+        ++draws;
+        uint256 sum;
+        uint256 c;
+        for (uint256 i; i < _who.length; ++i) {
+            if (ICanSit(msg.sender).canSit(market, _who[i])) ++c;
+        }
+        members = new address[](c);
+        seats = new uint8[](c);
+        c = 0;
+        for (uint256 i; i < _who.length; ++i) {
+            if (!ICanSit(msg.sender).canSit(market, _who[i])) continue;
+            members[c] = _who[i];
+            seats[c++] = _seats[i];
+            sum += _seats[i];
+        }
+        _rec[market][round] =
+            DrawRec(slot, slot, uint64(block.timestamp), k, uint8(sum), uint16(sum));
+        if (sum < minSeats || sum == 0) return (new address[](0), new uint8[](0));
+        _members[market][round] = members;
+        _memberSeats[market][round] = seats;
+    }
+
+    function beaconRoundOf(uint64 slot) external pure returns (uint64) {
+        return slot;
+    }
+
+    function beaconTime(uint64 round) external pure returns (uint256) {
+        return uint256(round) + DRAW_DELAY;
+    }
+
+    function panelOf(address, address market, uint8 round)
+        external
+        view
+        returns (address[] memory, uint8[] memory, DrawRec memory)
+    {
+        return (_members[market][round], _memberSeats[market][round], _rec[market][round]);
     }
 }
