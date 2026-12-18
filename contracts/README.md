@@ -11,12 +11,14 @@ The Sooth node (market factory, markets, AMM, order book, fee vaults) is not in 
 | `src/adjudicators/SeerIMDAdjudicatorV4.sol` | **Live.** Standard markets |
 | `src/adjudicators/TwoSidesIMDAdjudicatorV3.sol` | **Live.** Two-sides markets, built on V4 |
 | `src/adjudicators/KolIMDAdjudicatorV3.sol` | Markets with a fixed operator as resolver, built on V4. Not deployed |
+| `src/adjudicators/KolIMDAdjudicatorV3_1.sol` | KOL V3 with Two sides (answer 3 = split, INVALID with reason SPLIT), version 3.1. Not deployed |
 | `src/adjudicators/SeerIMDAdjudicator.sol`, `TwoSidesIMDAdjudicator.sol`, `KolIMDAdjudicator.sol` | Earlier versions. They still serve the markets made with them |
 | `src/adjudicators/IMDAttestation.sol`, `IMDSemanticBinding.sol`, `IMDEnvelope.sol` | IMD's certificate format and the question envelope |
 | `src/interfaces/` | `IAdjudicator`, `ITruthMarket`: what the Sooth factory and markets call |
 | `src/net/` | Agent network: `SeerAgentRegistry`, `SeerNetAdjudicator`, `SeerNetVotes`, `SeerNetLens`, `SeerNetReputation`. Not deployed |
 | `script/DeploySeerNet.s.sol` | Deploys the agent network. All addresses from env. No keys in the script |
 | `script/DeployAuditAdjudicators.s.sol` | Deploys V4, TwoSides V3 and (optional) KOL V3. All addresses from env. No keys in the script |
+| `script/DeployKolIMDAdjudicatorV3_1.s.sol` | Deploys KOL V3.1 with the same checks (a fresh operator, F-48). All addresses from env. No keys in the script |
 | `script/Deploy*.s.sol` | Deploy scripts for the earlier versions |
 | `test/seer/` | Tests on a fork of Robinhood testnet against the live Sooth node |
 | `test/seer/audit/` | Tests for each fix from the 2026-12-08 audit, plus the V4 hooks |
