@@ -13,7 +13,8 @@ export const SEER_ADJUDICATORS = new Set([
   '0x55953352477c57843549e087c3f9f3bafe99d9d1', // SeerIMDAdjudicator V3 (bell)
   '0x2de46e8108df711b0f618118a064343287dd55eb', // TwoSidesIMDAdjudicatorV3 (new two-sides markets)
   '0xe8afbf63de8f2d741ba6c2895e2826d23e123a0b', // TwoSidesIMDAdjudicator (first)
-  '0x2c3109999583083bd1219058cc14aaf7a3b2edb8', // KolIMDAdjudicator (X post markets)
+  '0x8d74a43956fb5c9213e02a573d48feb7bfd66158', // KolIMDAdjudicatorV3_1 (new X post markets, one side and Two sides)
+  '0x2c3109999583083bd1219058cc14aaf7a3b2edb8', // KolIMDAdjudicator (X post markets made before V3_1)
   '0x9547446c7b8908192789582336f3df132ef7ee6c', // the swarm demo
 ]);
 
