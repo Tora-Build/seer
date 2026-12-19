@@ -33,9 +33,15 @@
       "address": "0xe8afbf63de8f2d741ba6c2895e2826d23e123a0b",
       "use": "two-sides markets made before V3"
     },
-    "KolIMDAdjudicator": {
+    "KolIMDAdjudicatorV3_1": {
+   "address": "0x8d74a43956fb5c9213e02a573d48feb7bfd66158",
+   "profileHash": "0xee493db28b3198d6386eed08c075fb29ae7a3c1712a61ef176ff559da39ea960",
+   "deployBlock": 166693362,
+   "use": "new X-post markets, one side and Two sides"
+  },
+  "KolIMDAdjudicator": {
       "address": "0x2c3109999583083bd1219058cC14AAf7a3B2EDb8",
-      "use": "KOL markets"
+      "use": "X-post markets made before V3_1"
     },
     "SeerIMDAdjudicatorV2": {
       "address": "0x3DaD9295176650946C65e0d88e6b0185a8133995",
